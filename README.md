@@ -33,3 +33,10 @@ The binary will be at `target/release/ImageViewer.exe`.
 - `Space`: Play / pause video or animation
 - `C` / `Ctrl+E` / `Ctrl+L` / `Ctrl+R` / `Ctrl+Z` / `Ctrl+S`: Crop, resize, rotate, undo, save
 - `I` / `T` / `F11` / `Del`: Info panel, transparency grid, fullscreen, Recycle Bin
+
+## Support
+
+If you find this project useful, consider buying me a coffee!
+
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20me-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/apopovsky)
+[![Cafecito](https://img.shields.io/badge/Cafecito-Argentina-00A8E8?style=for-the-badge&logo=buymeacoffee&logoColor=white)](https://cafecito.app/apopovsky)
