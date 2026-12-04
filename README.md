@@ -11,6 +11,13 @@ Fast, lightweight image and video viewer and quick editor for Windows, built wit
 - **Windows integration**: User-level installer & file association manager (`--setup`, `--associate`, `--uninstall`).
 - **Multi-language**: English (default), Español, Português, Français, Deutsch, Italiano — switchable from the top-right `🌐` menu (persisted in `HKCU\Software\ImageViewer`).
 
+## Download & Install
+
+Download the latest release from [GitHub Releases](https://github.com/apopovsky/ImageViewer/releases/latest):
+
+- **Installer (recommended)**: `ImageViewer-Setup-<version>.exe` — fast, user-level Windows installer (no admin rights required). Installs to `%LOCALAPPDATA%\Programs\ImageViewer`, adds Start Menu / optional Desktop shortcuts, registers in Add/Remove Programs, and opens the file association manager.
+- **Portable**: `ImageViewer.exe` — standalone single-file executable, no installation required.
+
 ## Build & Run
 
 Requires [Rust](https://www.rust-lang.org/tools/install) (and optionally `ffmpeg`/`ffprobe` and ImageMagick `magick` in `PATH` for video and RAW/HEIC/AVIF decoding).
@@ -21,7 +28,8 @@ cargo build --release
 
 The binary will be at `target/release/ImageViewer.exe`.
 
-- Launch installer / file associations: `ImageViewer.exe --setup` (or `Instalar-ImageViewer.bat`)
+- Build the Windows installer locally (requires [Inno Setup 6](https://jrsoftware.org/isinfo.php)): `.\scripts\build-installer.ps1`
+- Launch built-in installer / file associations: `ImageViewer.exe --setup` (or `Instalar-ImageViewer.bat`)
 - Optional CLI language override: `ImageViewer.exe --lang en` (`en`, `es`, `pt`, `fr`, `de`, `it`)
 
 ## Shortcuts

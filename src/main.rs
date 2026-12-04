@@ -118,6 +118,7 @@ fn main() -> eframe::Result<()> {
     let mut start_installer = false;
     let mut start_assoc = false;
     let mut do_uninstall = false;
+    let mut do_uninstall_quiet = false;
     let mut cli_lang: Option<i18n::Language> = None;
 
     let mut args = std::env::args_os().skip(1);
@@ -127,6 +128,8 @@ fn main() -> eframe::Result<()> {
             start_installer = true;
         } else if s.eq_ignore_ascii_case("--associate") {
             start_assoc = true;
+        } else if s.eq_ignore_ascii_case("--uninstall-quiet") {
+            do_uninstall_quiet = true;
         } else if s.eq_ignore_ascii_case("--uninstall") {
             do_uninstall = true;
         } else if s.eq_ignore_ascii_case("--lang") {
@@ -145,6 +148,11 @@ fn main() -> eframe::Result<()> {
     }
 
     let initial_lang = cli_lang.unwrap_or_else(i18n::load_saved_language);
+
+    if do_uninstall_quiet {
+        let _ = associations::uninstall_application();
+        return Ok(());
+    }
 
     if do_uninstall {
         let t = initial_lang.tr();
