@@ -377,6 +377,44 @@ pub struct VideoProbeInfo {
     pub metadata_rows: Vec<(String, String)>,
 }
 
+fn parse_ratio(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once(':')?;
+    let num: u32 = a.trim().parse().ok()?;
+    let den: u32 = b.trim().parse().ok()?;
+    if num > 0 && den > 0 {
+        Some((num, den))
+    } else {
+        None
+    }
+}
+
+fn apply_display_geometry(
+    width: u32,
+    height: u32,
+    sar: Option<(u32, u32)>,
+    rotation_deg: f64,
+) -> (u32, u32) {
+    let (mut w, mut h) = (width, height);
+    if let Some((sar_num, sar_den)) = sar {
+        if sar_num != sar_den {
+            if sar_num > sar_den {
+                w = ((w as f64) * (sar_num as f64) / (sar_den as f64))
+                    .round()
+                    .max(1.0) as u32;
+            } else {
+                h = ((h as f64) * (sar_den as f64) / (sar_num as f64))
+                    .round()
+                    .max(1.0) as u32;
+            }
+        }
+    }
+    let norm_rot = ((rotation_deg.round() as i32) % 360 + 360) % 360;
+    if norm_rot == 90 || norm_rot == 270 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    (w, h)
+}
+
 pub fn probe_video(path: &Path) -> Result<VideoProbeInfo, String> {
     let out = new_hidden_command("ffprobe")
         .args([
@@ -385,7 +423,7 @@ pub fn probe_video(path: &Path) -> Result<VideoProbeInfo, String> {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,r_frame_rate,codec_name,codec_long_name,pix_fmt,bit_rate:format=duration,bit_rate,format_long_name",
+            "stream=width,height,sample_aspect_ratio,r_frame_rate,codec_name,codec_long_name,pix_fmt,bit_rate:stream_tags=rotate:stream_side_data=rotation:format=duration,bit_rate,format_long_name",
             "-of",
             "default=noprint_wrappers=1",
         ])
@@ -400,6 +438,8 @@ pub fn probe_video(path: &Path) -> Result<VideoProbeInfo, String> {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut sar: Option<(u32, u32)> = None;
+    let mut rotation_deg = 0.0f64;
     let mut duration_secs = 0.0f64;
     let mut fps = 30.0f64;
     let mut metadata_rows = Vec::new();
@@ -413,6 +453,12 @@ pub fn probe_video(path: &Path) -> Result<VideoProbeInfo, String> {
             match k.trim() {
                 "width" => width = v.parse().unwrap_or(0),
                 "height" => height = v.parse().unwrap_or(0),
+                "sample_aspect_ratio" => sar = parse_ratio(v),
+                "rotation" | "rotate" | "TAG:rotate" => {
+                    if let Ok(deg) = v.parse::<f64>() {
+                        rotation_deg = deg;
+                    }
+                }
                 "duration" => duration_secs = v.parse().unwrap_or(0.0),
                 "r_frame_rate" => {
                     if let Some((num, den)) = v.split_once('/') {
@@ -446,9 +492,15 @@ pub fn probe_video(path: &Path) -> Result<VideoProbeInfo, String> {
         return Err("File does not contain a valid video stream".to_string());
     }
 
+    let (display_w, display_h) = apply_display_geometry(width, height, sar, rotation_deg);
+    let norm_rot = ((rotation_deg.round() as i32) % 360 + 360) % 360;
+    if norm_rot != 0 {
+        metadata_rows.push(("Rotation".to_string(), format!("{norm_rot}°")));
+    }
+
     Ok(VideoProbeInfo {
-        width,
-        height,
+        width: display_w,
+        height: display_h,
         duration_secs,
         fps,
         metadata_rows,
@@ -493,7 +545,9 @@ pub fn decode_thumbnail(path: &Path, max_edge: u32) -> Result<egui::ColorImage, 
     let img = match kind {
         MediaKind::VectorSvg => render_svg_to_image(path, max_edge, max_edge)?,
         MediaKind::Video => {
-            let vf = format!("scale={max_edge}:-1");
+            let vf = format!(
+                "scale='iw*sar':ih,scale={max_edge}:{max_edge}:force_original_aspect_ratio=decrease,setsar=1"
+            );
             let attempt = new_hidden_command("ffmpeg")
                 .args(["-v", "error", "-ss", "00:00:00.500", "-i"])
                 .arg(path)
@@ -595,5 +649,23 @@ mod tests {
         assert_eq!(thumb.size[1], 64);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn computes_video_display_geometry_for_rotation_and_sar() {
+        // Portrait phone video stored as 3840x2160 with -90° display matrix
+        assert_eq!(apply_display_geometry(3840, 2160, None, -90.0), (2160, 3840));
+        assert_eq!(apply_display_geometry(3840, 2160, None, 90.0), (2160, 3840));
+        assert_eq!(apply_display_geometry(3840, 2160, None, 270.0), (2160, 3840));
+        assert_eq!(apply_display_geometry(3840, 2160, None, 180.0), (3840, 2160));
+        // Anamorphic 1440x1080 with 4:3 SAR -> 1920x1080
+        assert_eq!(apply_display_geometry(1440, 1080, Some((4, 3)), 0.0), (1920, 1080));
+        // NTSC DVD 720x480 with 8:9 SAR -> 720x540 (4:3)
+        assert_eq!(apply_display_geometry(720, 480, Some((8, 9)), 0.0), (720, 540));
+        // Combined SAR + rotation
+        assert_eq!(apply_display_geometry(1440, 1080, Some((4, 3)), -90.0), (1080, 1920));
+        assert_eq!(parse_ratio("4:3"), Some((4, 3)));
+        assert_eq!(parse_ratio("0:1"), None);
+        assert_eq!(parse_ratio("N/A"), None);
     }
 }
