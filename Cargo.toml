@@ -1,6 +1,6 @@
 [package]
 name = "image-viewer"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Fast image and video viewer and editor for Windows"
 
@@ -20,6 +20,26 @@ rfd = "0.15"
 arboard = "3.4"
 trash = "5.1"
 winreg = "0.52"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-20"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Foundation_Numerics",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
 
 [profile.dev]
 opt-level = 1

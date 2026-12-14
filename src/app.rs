@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, Key, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
 use image::GenericImageView;
 
@@ -11,19 +12,28 @@ use crate::associations::{
     ExtCategory, ALL_SUPPORTED_EXTS,
 };
 
+use crate::bg_remove::{self, BgFillOption, BgRemoveEvent};
 use crate::cache::{MediaCache, ThumbStatus};
 use crate::editor::{
     crop_rect_pixels, save_copy_dialog, save_overwrite, CropAspect, CropDragMode,
     ImageEditorState, ResizeFilter,
 };
+use crate::editor_ops::{
+    apply_adjustments, apply_blur_region, apply_pixelate_region, build_text_or_emoji_sticker,
+    compute_auto_enhance_params, draw_arrow, draw_ellipse_outline, draw_rect_outline, draw_segment,
+    encode_export_bytes, rotate_free, stamp_sticker_on_image, ExportFormat, MarkupTool,
+    StickerDragMode,
+};
 use crate::i18n::{self, Language};
 use crate::map_tile::{GpsMapCache, MapState};
-use crate::media::decoder::DecodedMedia;
+use crate::media::decoder::{dynamic_to_color_image, DecodedMedia};
 use crate::media::video::{format_duration, VideoPlayer};
 use crate::media::{
     format_file_size, format_system_time, scan_directory, sort_items, MediaItem, MediaKind,
     SortOrder,
 };
+use crate::ocr;
+use crate::text_render::EMOJI_PALETTE;
 use crate::theme::{self, Icon, RgbHistogram};
 use crate::windows_shell::{
     copy_image_to_clipboard, copy_text_to_clipboard, find_registered_editors, launch_with_app,
@@ -128,10 +138,24 @@ pub struct ImageViewerApp {
     delete_modal_selected_btn: usize,
     assoc_modal: AssocModalState,
     toast: Option<ToastMessage>,
+
+    // v0.3.0 AI Background Removal & Native OCR
+    bg_remove_modal_open: bool,
+    bg_remove_solid: bool,
+    bg_remove_color: [u8; 3],
+    bg_remove_busy: bool,
+    bg_remove_status: String,
+    bg_remove_tx: Sender<BgRemoveEvent>,
+    bg_remove_rx: Receiver<BgRemoveEvent>,
+    ocr_busy: bool,
+    ocr_tx: Sender<Result<String, String>>,
+    ocr_rx: Receiver<Result<String, String>>,
 }
 
 impl ImageViewerApp {
     pub fn new(initial_target: Option<PathBuf>, lang: Language) -> Self {
+        let (bg_remove_tx, bg_remove_rx) = unbounded();
+        let (ocr_tx, ocr_rx) = unbounded();
         let mut app = Self {
             current_dir: None,
             items: Vec::new(),
@@ -176,6 +200,17 @@ impl ImageViewerApp {
             delete_modal_selected_btn: 0,
             assoc_modal: AssocModalState::default(),
             toast: None,
+
+            bg_remove_modal_open: false,
+            bg_remove_solid: false,
+            bg_remove_color: [255, 255, 255],
+            bg_remove_busy: false,
+            bg_remove_status: String::new(),
+            bg_remove_tx,
+            bg_remove_rx,
+            ocr_busy: false,
+            ocr_tx,
+            ocr_rx,
         };
 
         if let Some(target) = initial_target {
@@ -566,8 +601,15 @@ impl ImageViewerApp {
             return;
         }
 
-        // Toggle Gallery / Single with Enter (unless cropping or resizing)
-        if !self.editor.crop.active && !self.editor.resize.open && ctx.input(|i| i.key_pressed(Key::Enter)) {
+        // Toggle Gallery / Single with Enter (unless cropping, resizing, or using a tool)
+        let modal_or_tool_open = self.editor.crop.active
+            || self.editor.resize.open
+            || self.editor.adjust.active
+            || self.editor.straighten.active
+            || self.editor.markup.active
+            || self.editor.export.open
+            || self.bg_remove_modal_open;
+        if !modal_or_tool_open && ctx.input(|i| i.key_pressed(Key::Enter)) {
             match self.view_mode {
                 ViewMode::Single => {
                     if !self.items.is_empty() {
@@ -611,6 +653,16 @@ impl ImageViewerApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.editor.resize.open {
                 self.editor.resize.open = false;
+            } else if self.editor.export.open {
+                self.editor.export.open = false;
+            } else if self.bg_remove_modal_open && !self.bg_remove_busy {
+                self.bg_remove_modal_open = false;
+            } else if self.editor.adjust.active {
+                self.editor.adjust.reset();
+            } else if self.editor.straighten.active {
+                self.editor.straighten.reset();
+            } else if self.editor.markup.active {
+                self.editor.markup.reset();
             } else if self.is_fullscreen {
                 self.is_fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -886,7 +938,9 @@ impl ImageViewerApp {
                                         .on_hover_text(t.tip_crop)
                                         .clicked()
                                         {
-                                            self.editor.crop.active = !self.editor.crop.active;
+                                            let next = !self.editor.crop.active;
+                                            self.editor.close_interactive_tools();
+                                            self.editor.crop.active = next;
                                             if self.editor.crop.active {
                                                 self.editor.crop.reset();
                                                 self.fit_mode = true;
@@ -900,6 +954,99 @@ impl ImageViewerApp {
                                             if let Some(img) = self.current_display_image() {
                                                 let (w, h) = img.dimensions();
                                                 self.editor.resize.open_with_dims(w, h);
+                                            }
+                                        }
+                                        let v3 = self.lang.tr_v3();
+                                        ui.add_space(2.0);
+                                        if theme::icon_button(
+                                            ui,
+                                            Icon::Sliders,
+                                            tool_sz,
+                                            self.editor.adjust.active,
+                                            false,
+                                        )
+                                        .on_hover_text(v3.tip_adjust)
+                                        .clicked()
+                                        {
+                                            let next = !self.editor.adjust.active;
+                                            self.editor.close_interactive_tools();
+                                            if next {
+                                                if let Some(img) = self.current_display_image() {
+                                                    self.editor.adjust.open(img);
+                                                }
+                                            }
+                                        }
+                                        if theme::icon_button(
+                                            ui,
+                                            Icon::Straighten,
+                                            tool_sz,
+                                            self.editor.straighten.active,
+                                            false,
+                                        )
+                                        .on_hover_text(v3.tip_straighten)
+                                        .clicked()
+                                        {
+                                            let next = !self.editor.straighten.active;
+                                            self.editor.close_interactive_tools();
+                                            if next {
+                                                if let Some(img) = self.current_display_image() {
+                                                    self.editor.straighten.open(img);
+                                                    self.fit_mode = true;
+                                                    self.pan = Vec2::ZERO;
+                                                }
+                                            }
+                                        }
+                                        if theme::icon_button(
+                                            ui,
+                                            Icon::Markup,
+                                            tool_sz,
+                                            self.editor.markup.active,
+                                            false,
+                                        )
+                                        .on_hover_text(v3.tip_markup)
+                                        .clicked()
+                                        {
+                                            let next = !self.editor.markup.active;
+                                            self.editor.close_interactive_tools();
+                                            self.editor.markup.active = next;
+                                        }
+                                        ui.add_space(4.0);
+                                        if theme::icon_button(
+                                            ui,
+                                            Icon::MagicWand,
+                                            tool_sz,
+                                            self.bg_remove_modal_open || self.bg_remove_busy,
+                                            false,
+                                        )
+                                        .on_hover_text(v3.tip_remove_bg)
+                                        .clicked()
+                                        {
+                                            self.bg_remove_modal_open = true;
+                                        }
+                                        if theme::icon_button(
+                                            ui,
+                                            Icon::OcrText,
+                                            tool_sz,
+                                            self.ocr_busy,
+                                            false,
+                                        )
+                                        .on_hover_text(v3.tip_ocr)
+                                        .clicked()
+                                        {
+                                            self.trigger_ocr();
+                                        }
+                                        if theme::icon_button(
+                                            ui,
+                                            Icon::Export,
+                                            tool_sz,
+                                            self.editor.export.open,
+                                            false,
+                                        )
+                                        .on_hover_text(v3.tip_export)
+                                        .clicked()
+                                        {
+                                            if let Some(item_path) = self.current_item().map(|i| i.path.clone()) {
+                                                self.editor.export.open_for_path(&item_path);
                                             }
                                         }
                                     });
@@ -1987,6 +2134,42 @@ impl ImageViewerApp {
                 // Obtain texture to render
                 let texture_opt: Option<(egui::TextureId, [usize; 2])> = if let Some(vp) = &self.video_player {
                     vp.texture.as_ref().map(|t| (t.id(), vp.stream_size))
+                } else if self.editor.adjust.active && !self.editor.adjust.show_before {
+                    if self.editor.adjust.last_rendered_params.as_ref() != Some(&self.editor.adjust.params) {
+                        if let Some(prev_base) = &self.editor.adjust.preview_base {
+                            let adjusted = apply_adjustments(prev_base, &self.editor.adjust.params);
+                            let color = dynamic_to_color_image(&adjusted);
+                            self.editor.adjust.preview_texture = Some(ctx.load_texture(
+                                "editor_adjust_preview",
+                                color,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                            self.editor.adjust.last_rendered_params = Some(self.editor.adjust.params.clone());
+                        }
+                    }
+                    self.editor.adjust.preview_texture.as_ref().map(|t| (t.id(), t.size()))
+                } else if self.editor.straighten.active {
+                    let key = (
+                        (self.editor.straighten.angle_deg * 10.0).round() as i32,
+                        self.editor.straighten.auto_crop,
+                    );
+                    if self.editor.straighten.last_rendered_key != Some(key) {
+                        if let Some(prev_base) = &self.editor.straighten.preview_base {
+                            let rotated = rotate_free(
+                                prev_base,
+                                self.editor.straighten.angle_deg,
+                                self.editor.straighten.auto_crop,
+                            );
+                            let color = dynamic_to_color_image(&rotated);
+                            self.editor.straighten.preview_texture = Some(ctx.load_texture(
+                                "editor_straighten_preview",
+                                color,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                            self.editor.straighten.last_rendered_key = Some(key);
+                        }
+                    }
+                    self.editor.straighten.preview_texture.as_ref().map(|t| (t.id(), t.size()))
                 } else if self.editor.is_dirty {
                     if self.editor.working_texture.is_none() {
                         if let Some(img) = &self.editor.working_image {
@@ -2028,14 +2211,14 @@ impl ImageViewerApp {
                         canvas_rect
                     };
 
-                    let pad = if self.editor.crop.active { 32.0 } else { 8.0 };
+                    let pad = if self.editor.has_canvas_tool_active() { 32.0 } else { 8.0 };
                     let avail_w = (view_rect.width() - pad).max(16.0);
                     let avail_h = (view_rect.height() - pad).max(16.0);
                     let fit_scale = (avail_w / img_w).min(avail_h / img_h);
                     self.last_fit_scale = fit_scale;
 
                     // Mouse wheel: Wheel alone = navigate prev/next; Ctrl + Wheel = zoom anchored at cursor
-                    if !self.editor.crop.active && response.hovered() {
+                    if !self.editor.has_canvas_tool_active() && response.hovered() {
                         let (scroll_y, ctrl_down) = ctx.input(|i| {
                             (i.raw_scroll_delta.y, i.modifiers.ctrl || i.modifiers.command)
                         });
@@ -2070,7 +2253,7 @@ impl ImageViewerApp {
                     }
 
                     // Double click toggles Fit <-> 100%
-                    if !self.editor.crop.active && response.double_clicked() {
+                    if !self.editor.has_canvas_tool_active() && response.double_clicked() {
                         if self.fit_mode {
                             let old_scale = fit_scale;
                             let new_zoom = 1.0f32;
@@ -2088,7 +2271,7 @@ impl ImageViewerApp {
                     }
 
                     // Drag to pan when zoomed
-                    if !self.editor.crop.active && response.dragged_by(egui::PointerButton::Primary) {
+                    if !self.editor.has_canvas_tool_active() && response.dragged_by(egui::PointerButton::Primary) {
                         if self.fit_mode {
                             self.fit_mode = false;
                             self.zoom = fit_scale;
@@ -2119,6 +2302,24 @@ impl ImageViewerApp {
                     if self.editor.crop.active {
                         self.handle_and_draw_crop_overlay(ui, &painter, img_rect, img_w as u32, img_h as u32);
                     }
+
+                    // Straighten rule-of-thirds reference grid
+                    if self.editor.straighten.active {
+                        let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 110));
+                        for i in 1..3 {
+                            let frac = i as f32 / 3.0;
+                            let x = img_rect.min.x + img_rect.width() * frac;
+                            let y = img_rect.min.y + img_rect.height() * frac;
+                            painter.line_segment([Pos2::new(x, img_rect.min.y), Pos2::new(x, img_rect.max.y)], grid_stroke);
+                            painter.line_segment([Pos2::new(img_rect.min.x, y), Pos2::new(img_rect.max.x, y)], grid_stroke);
+                        }
+                        painter.rect_stroke(img_rect, 0.0, Stroke::new(1.0_f32, theme::ACCENT_AMBER));
+                    }
+
+                    // Markup & Stickers interactive overlay
+                    if self.editor.markup.active {
+                        self.handle_and_draw_markup_overlay(ctx, ui, &painter, img_rect);
+                    }
                 } else if let Some(err) = self.cache.get_full_error(&item.path) {
                     ui.painter().text(
                         canvas_rect.center(),
@@ -2138,7 +2339,7 @@ impl ImageViewerApp {
                 }
 
                 // Right-click context menu on canvas
-                if !self.editor.crop.active {
+                if !self.editor.has_canvas_tool_active() {
                     let t = self.lang.tr();
                     let item_path = item.path.clone();
                     let editors = self.get_editors_for(&item_path);
@@ -2190,7 +2391,7 @@ impl ImageViewerApp {
                 }
 
                 // Floating Left / Right navigation buttons
-                if self.items.len() > 1 && !self.editor.crop.active {
+                if self.items.len() > 1 && !self.editor.has_canvas_tool_active() {
                     let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
                     let near_left = pointer_pos
                         .map(|p| canvas_rect.contains(p) && p.x - canvas_rect.min.x < 120.0)
@@ -3529,6 +3730,932 @@ impl ImageViewerApp {
             self.assoc_modal.open = false;
         }
     }
+
+    // ── v0.3.0 Studio Editor, AI Background Removal, OCR & Optimized Export ───
+
+    fn poll_v3_tasks(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.bg_remove_rx.try_recv() {
+            match ev {
+                BgRemoveEvent::Status(msg) => {
+                    self.bg_remove_status = msg;
+                    ctx.request_repaint();
+                }
+                BgRemoveEvent::Done(out_img) => {
+                    self.bg_remove_busy = false;
+                    self.bg_remove_modal_open = false;
+                    self.bg_remove_status.clear();
+                    if let Some(base) = self.current_display_image_base() {
+                        self.editor.commit_custom(Some(ctx), &base, out_img);
+                    }
+                    if !self.bg_remove_solid {
+                        self.show_checkerboard = true;
+                    }
+                    let msg = self.lang.tr_v3().toast_bg_removed;
+                    self.set_toast(msg, false);
+                    ctx.request_repaint();
+                }
+                BgRemoveEvent::Error(err) => {
+                    self.bg_remove_busy = false;
+                    self.bg_remove_status.clear();
+                    self.set_toast(err, true);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        if self.bg_remove_busy {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+
+        while let Ok(res) = self.ocr_rx.try_recv() {
+            self.ocr_busy = false;
+            let v3 = self.lang.tr_v3();
+            match res {
+                Ok(text) if !text.trim().is_empty() => {
+                    if let Err(e) = copy_text_to_clipboard(&text) {
+                        self.set_toast(e, true);
+                    } else {
+                        self.set_toast(v3.toast_ocr_copied, false);
+                    }
+                }
+                Ok(_) => {
+                    self.set_toast(v3.toast_ocr_empty, false);
+                }
+                Err(e) => {
+                    self.set_toast(e, true);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn trigger_ocr(&mut self) {
+        if self.ocr_busy {
+            return;
+        }
+        let Some(img) = self.current_display_image() else {
+            return;
+        };
+        self.ocr_busy = true;
+        let msg = self.lang.tr_v3().toast_ocr_running;
+        self.set_toast(msg, false);
+        let tx = self.ocr_tx.clone();
+        std::thread::spawn(move || {
+            let res = ocr::recognize_text(&img);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn render_editor_tool_panel(&mut self, ctx: &egui::Context) {
+        if self.view_mode != ViewMode::Single {
+            return;
+        }
+        if !self.editor.adjust.active && !self.editor.straighten.active && !self.editor.markup.active {
+            return;
+        }
+
+        let v3 = self.lang.tr_v3();
+        let panel_frame = egui::Frame::none()
+            .fill(theme::BG_PANEL)
+            .inner_margin(egui::Margin::symmetric(12.0, 12.0))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE));
+
+        egui::SidePanel::left("editor_v3_tool_panel")
+            .resizable(false)
+            .exact_width(272.0)
+            .frame(panel_frame)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if self.editor.adjust.active {
+                        self.render_adjust_panel_contents(ctx, ui, v3);
+                    } else if self.editor.straighten.active {
+                        self.render_straighten_panel_contents(ctx, ui, v3);
+                    } else if self.editor.markup.active {
+                        self.render_markup_panel_contents(ctx, ui, v3);
+                    }
+                });
+            });
+    }
+
+    fn render_adjust_panel_contents(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, v3: &i18n::V3Texts) {
+        ui.heading(egui::RichText::new(v3.adjust_title).color(theme::TEXT_PRIMARY));
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui.button(v3.btn_auto_enhance).clicked() {
+                if let Some(base) = &self.editor.adjust.base_snapshot {
+                    self.editor.adjust.params = compute_auto_enhance_params(base);
+                }
+            }
+            let ba_btn = ui.add(
+                egui::Button::new(v3.btn_before_after).fill(if self.editor.adjust.show_before {
+                    theme::ACCENT_AMBER_FILL
+                } else {
+                    theme::BG_CONTROL
+                }),
+            );
+            if ba_btn.clicked() {
+                self.editor.adjust.show_before = !self.editor.adjust.show_before;
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let p = &mut self.editor.adjust.params;
+        ui.label(v3.lbl_exposure);
+        ui.add(egui::Slider::new(&mut p.exposure, -2.0..=2.0).fixed_decimals(2));
+        ui.label(v3.lbl_brightness);
+        ui.add(egui::Slider::new(&mut p.brightness, -100.0..=100.0).fixed_decimals(0));
+        ui.label(v3.lbl_contrast);
+        ui.add(egui::Slider::new(&mut p.contrast, -100.0..=100.0).fixed_decimals(0));
+        ui.label(v3.lbl_saturation);
+        ui.add(egui::Slider::new(&mut p.saturation, -100.0..=100.0).fixed_decimals(0));
+        ui.label(v3.lbl_temperature);
+        ui.add(egui::Slider::new(&mut p.temperature, -100.0..=100.0).fixed_decimals(0));
+        ui.label(v3.lbl_tint);
+        ui.add(egui::Slider::new(&mut p.tint, -100.0..=100.0).fixed_decimals(0));
+        ui.label(v3.lbl_sharpness);
+        ui.add(egui::Slider::new(&mut p.sharpness, 0.0..=100.0).fixed_decimals(0));
+        ui.add_space(4.0);
+        ui.checkbox(&mut p.grayscale, v3.lbl_grayscale);
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(v3.btn_apply).color(Color32::WHITE))
+                        .fill(theme::ACCENT_GREEN),
+                )
+                .clicked()
+            {
+                if let (Some(snap), Some(base)) = (
+                    self.editor.adjust.base_snapshot.clone(),
+                    self.current_display_image_base(),
+                ) {
+                    if !self.editor.adjust.params.is_identity() {
+                        let final_img = apply_adjustments(&snap, &self.editor.adjust.params);
+                        self.editor.commit_custom(Some(ctx), &base, final_img);
+                    }
+                }
+                self.editor.adjust.reset();
+            }
+            if ui.button(v3.btn_reset).clicked() {
+                self.editor.adjust.params = Default::default();
+            }
+            if ui.button(v3.btn_cancel).clicked() {
+                self.editor.adjust.reset();
+            }
+        });
+    }
+
+    fn render_straighten_panel_contents(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, v3: &i18n::V3Texts) {
+        ui.heading(egui::RichText::new(v3.straighten_title).color(theme::TEXT_PRIMARY));
+        ui.add_space(10.0);
+
+        ui.label(format!("{}: {:.1}°", v3.lbl_angle, self.editor.straighten.angle_deg));
+        ui.add(egui::Slider::new(&mut self.editor.straighten.angle_deg, -45.0..=45.0).suffix("°"));
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.editor.straighten.auto_crop, v3.lbl_auto_crop);
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            for preset in [-5.0_f32, -1.0, 0.0, 1.0, 5.0] {
+                if ui.small_button(format!("{preset:+.0}°")).clicked() {
+                    if preset == 0.0 {
+                        self.editor.straighten.angle_deg = 0.0;
+                    } else {
+                        self.editor.straighten.angle_deg =
+                            (self.editor.straighten.angle_deg + preset).clamp(-45.0, 45.0);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(egui::RichText::new(v3.btn_apply).color(Color32::WHITE))
+                        .fill(theme::ACCENT_GREEN),
+                )
+                .clicked()
+            {
+                if let (Some(snap), Some(base)) = (
+                    self.editor.straighten.base_snapshot.clone(),
+                    self.current_display_image_base(),
+                ) {
+                    if self.editor.straighten.angle_deg.abs() >= 0.05 {
+                        let final_img = rotate_free(
+                            &snap,
+                            self.editor.straighten.angle_deg,
+                            self.editor.straighten.auto_crop,
+                        );
+                        self.editor.commit_custom(Some(ctx), &base, final_img);
+                    }
+                }
+                self.editor.straighten.reset();
+            }
+            if ui.button(v3.btn_reset).clicked() {
+                self.editor.straighten.angle_deg = 0.0;
+            }
+            if ui.button(v3.btn_cancel).clicked() {
+                self.editor.straighten.reset();
+            }
+        });
+    }
+
+    fn render_markup_panel_contents(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, v3: &i18n::V3Texts) {
+        ui.heading(egui::RichText::new(v3.markup_title).color(theme::TEXT_PRIMARY));
+        ui.add_space(8.0);
+
+        // Tool selector grid
+        let tools = [
+            (MarkupTool::Arrow, v3.tool_arrow),
+            (MarkupTool::Rect, v3.tool_rect),
+            (MarkupTool::Circle, v3.tool_circle),
+            (MarkupTool::Freehand, v3.tool_freehand),
+            (MarkupTool::Blur, v3.tool_blur),
+            (MarkupTool::Pixelate, v3.tool_pixelate),
+            (MarkupTool::Text, v3.tool_text),
+            (MarkupTool::Emoji, v3.tool_emoji),
+            (MarkupTool::Sticker, v3.tool_sticker),
+        ];
+
+        egui::Grid::new("markup_tools_grid")
+            .num_columns(3)
+            .spacing(Vec2::new(4.0, 4.0))
+            .show(ui, |ui| {
+                for (i, (tool, label)) in tools.iter().enumerate() {
+                    let selected = self.editor.markup.tool == *tool;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(*label).size(12.0).color(if selected {
+                            theme::ACCENT_AMBER_TEXT
+                        } else {
+                            theme::TEXT_PRIMARY
+                        }),
+                    )
+                    .min_size(Vec2::new(76.0, 26.0))
+                    .fill(if selected {
+                        theme::ACCENT_AMBER_FILL
+                    } else {
+                        theme::BG_CONTROL
+                    });
+                    if ui.add(btn).clicked() {
+                        self.editor.markup.tool = *tool;
+                    }
+                    if (i + 1) % 3 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        let cur_tool = self.editor.markup.tool;
+
+        // Color & Stroke controls for drawing/text tools
+        if matches!(
+            cur_tool,
+            MarkupTool::Arrow | MarkupTool::Rect | MarkupTool::Circle | MarkupTool::Freehand | MarkupTool::Text
+        ) {
+            ui.horizontal(|ui| {
+                ui.label(v3.lbl_color);
+                let mut srgba = self.editor.markup.color;
+                if ui.color_edit_button_srgba_unmultiplied(&mut srgba).changed() {
+                    self.editor.markup.color = srgba;
+                }
+                // Quick color swatches
+                for swatch in [
+                    [239, 68, 68, 255],
+                    [245, 158, 11, 255],
+                    [34, 197, 94, 255],
+                    [59, 130, 246, 255],
+                    [255, 255, 255, 255],
+                    [17, 17, 17, 255],
+                ] {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                    ui.painter().rect_filled(
+                        r,
+                        Rounding::same(3.0),
+                        Color32::from_rgba_unmultiplied(swatch[0], swatch[1], swatch[2], 255),
+                    );
+                    if resp.clicked() {
+                        self.editor.markup.color = swatch;
+                    }
+                }
+            });
+        }
+
+        if matches!(
+            cur_tool,
+            MarkupTool::Arrow | MarkupTool::Rect | MarkupTool::Circle | MarkupTool::Freehand
+        ) {
+            ui.label(v3.lbl_stroke);
+            ui.add(egui::Slider::new(&mut self.editor.markup.stroke_width, 2.0..=36.0).suffix(" px"));
+        }
+
+        if matches!(cur_tool, MarkupTool::Blur | MarkupTool::Pixelate) {
+            ui.label(v3.lbl_strength);
+            ui.add(egui::Slider::new(&mut self.editor.markup.censor_strength, 6.0..=40.0));
+        }
+
+        if cur_tool == MarkupTool::Text {
+            ui.text_edit_singleline(&mut self.editor.markup.text_input);
+            ui.label(v3.lbl_size);
+            ui.add(egui::Slider::new(&mut self.editor.markup.font_size, 18.0..=180.0).suffix(" px"));
+            if ui
+                .add_enabled(
+                    !self.editor.markup.text_input.trim().is_empty(),
+                    egui::Button::new(v3.btn_place_text),
+                )
+                .clicked()
+            {
+                if let Some(img) = self.current_display_image() {
+                    let (cw, ch) = img.dimensions();
+                    match build_text_or_emoji_sticker(
+                        &self.editor.markup.text_input,
+                        self.editor.markup.font_size,
+                        self.editor.markup.color,
+                        false,
+                    ) {
+                        Ok(bmp) => self.editor.markup.place_sticker_image(bmp, cw, ch),
+                        Err(e) => self.set_toast(e, true),
+                    }
+                }
+            }
+        }
+
+        if cur_tool == MarkupTool::Emoji {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.editor.markup.emoji_input)
+                        .desired_width(64.0),
+                );
+                if ui.button(v3.btn_place_emoji).clicked() {
+                    if let Some(img) = self.current_display_image() {
+                        let (cw, ch) = img.dimensions();
+                        match build_text_or_emoji_sticker(
+                            &self.editor.markup.emoji_input,
+                            self.editor.markup.emoji_size,
+                            [255, 255, 255, 255],
+                            true,
+                        ) {
+                            Ok(bmp) => self.editor.markup.place_sticker_image(bmp, cw, ch),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            egui::Grid::new("emoji_palette_grid")
+                .num_columns(6)
+                .spacing(Vec2::new(3.0, 3.0))
+                .show(ui, |ui| {
+                    for (idx, emoji) in EMOJI_PALETTE.iter().enumerate() {
+                        if ui
+                            .add(egui::Button::new(egui::RichText::new(*emoji).size(16.0)).min_size(Vec2::splat(34.0)))
+                            .clicked()
+                        {
+                            self.editor.markup.emoji_input = (*emoji).to_string();
+                            if let Some(img) = self.current_display_image() {
+                                let (cw, ch) = img.dimensions();
+                                match build_text_or_emoji_sticker(
+                                    emoji,
+                                    self.editor.markup.emoji_size,
+                                    [255, 255, 255, 255],
+                                    true,
+                                ) {
+                                    Ok(bmp) => self.editor.markup.place_sticker_image(bmp, cw, ch),
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                            }
+                        }
+                        if (idx + 1) % 6 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        }
+
+        if cur_tool == MarkupTool::Sticker {
+            if ui.button(v3.btn_load_sticker).clicked() {
+                let picked = rfd::FileDialog::new()
+                    .add_filter("Stickers / Images", &["png", "webp", "svg", "gif", "jpg", "jpeg"])
+                    .pick_file();
+                if let Some(path) = picked {
+                    if let Some(canvas_img) = self.current_display_image() {
+                        let (cw, ch) = canvas_img.dimensions();
+                        match crate::media::decoder::decode_media(&path) {
+                            Ok(dec) if !dec.frames.is_empty() => {
+                                let rgba = dec.frames[0].image.to_rgba8();
+                                self.editor.markup.place_sticker_image(rgba, cw, ch);
+                            }
+                            Ok(_) => self.set_toast("Empty sticker image", true),
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active placed sticker/emoji/text controls
+        if self.editor.markup.sticker.is_some() {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(v3.hint_sticker_drag).small().color(theme::TEXT_SECONDARY));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(v3.btn_stamp_sticker).color(Color32::WHITE))
+                            .fill(theme::ACCENT_GREEN),
+                    )
+                    .clicked()
+                {
+                    if let (Some(sticker), Some(cur), Some(base)) = (
+                        self.editor.markup.sticker.take(),
+                        self.current_display_image(),
+                        self.current_display_image_base(),
+                    ) {
+                        let stamped = stamp_sticker_on_image(&cur, &sticker);
+                        self.editor.commit_custom(Some(ctx), &base, stamped);
+                    }
+                }
+                if ui.button(v3.btn_cancel).clicked() {
+                    self.editor.markup.sticker = None;
+                }
+            });
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(v3.btn_done).clicked() {
+                self.editor.markup.reset();
+            }
+        });
+    }
+
+    fn handle_and_draw_markup_overlay(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        painter: &egui::Painter,
+        img_rect: Rect,
+    ) {
+        let to_norm = |p: Pos2| -> [f32; 2] {
+            [
+                ((p.x - img_rect.min.x) / img_rect.width().max(1.0)).clamp(0.0, 1.0),
+                ((p.y - img_rect.min.y) / img_rect.height().max(1.0)).clamp(0.0, 1.0),
+            ]
+        };
+        let to_screen = |n: [f32; 2]| -> Pos2 {
+            Pos2::new(
+                img_rect.min.x + n[0] * img_rect.width(),
+                img_rect.min.y + n[1] * img_rect.height(),
+            )
+        };
+
+        // 1. If a sticker / emoji / text overlay is active, handle moving & resizing it first
+        if let Some(sticker) = &mut self.editor.markup.sticker {
+            if sticker.texture.is_none() {
+                let [w, h] = [sticker.image.width() as usize, sticker.image.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied([w, h], sticker.image.as_raw());
+                sticker.texture = Some(ctx.load_texture(
+                    "markup_active_sticker",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+
+            let s_min = to_screen([sticker.rect_norm[0], sticker.rect_norm[1]]);
+            let s_max = to_screen([sticker.rect_norm[2], sticker.rect_norm[3]]);
+            let s_rect = Rect::from_min_max(s_min, s_max);
+
+            if let Some(tex) = &sticker.texture {
+                painter.image(
+                    tex.id(),
+                    s_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            painter.rect_stroke(s_rect, 2.0, Stroke::new(1.5_f32, theme::ACCENT_AMBER));
+            let handle_rect = Rect::from_center_size(s_rect.max, Vec2::splat(14.0));
+            painter.rect_filled(handle_rect, 3.0, theme::ACCENT_AMBER);
+
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            let pressed = ui.input(|i| i.pointer.primary_pressed());
+            let down = ui.input(|i| i.pointer.primary_down());
+
+            if pressed {
+                if let Some(pos) = pointer {
+                    if handle_rect.expand(6.0).contains(pos) {
+                        sticker.drag_mode = Some(StickerDragMode::ResizeBR);
+                        sticker.drag_start_rect = sticker.rect_norm;
+                        sticker.drag_start_pointer = to_norm(pos);
+                    } else if s_rect.contains(pos) {
+                        sticker.drag_mode = Some(StickerDragMode::Move);
+                        sticker.drag_start_rect = sticker.rect_norm;
+                        sticker.drag_start_pointer = to_norm(pos);
+                    }
+                }
+            }
+
+            if down {
+                if let (Some(mode), Some(pos)) = (sticker.drag_mode, pointer) {
+                    let cur = to_norm(pos);
+                    let dx = cur[0] - sticker.drag_start_pointer[0];
+                    let dy = cur[1] - sticker.drag_start_pointer[1];
+                    match mode {
+                        StickerDragMode::Move => {
+                            let w = sticker.drag_start_rect[2] - sticker.drag_start_rect[0];
+                            let h = sticker.drag_start_rect[3] - sticker.drag_start_rect[1];
+                            let nx0 = (sticker.drag_start_rect[0] + dx).clamp(-w * 0.5, 1.0 - w * 0.5);
+                            let ny0 = (sticker.drag_start_rect[1] + dy).clamp(-h * 0.5, 1.0 - h * 0.5);
+                            sticker.rect_norm = [nx0, ny0, nx0 + w, ny0 + h];
+                        }
+                        StickerDragMode::ResizeBR => {
+                            let img_aspect = img_rect.width() / img_rect.height().max(1.0);
+                            let new_w = (sticker.drag_start_rect[2] - sticker.drag_start_rect[0] + dx).max(0.03);
+                            let new_h = (new_w * img_aspect / sticker.aspect.max(0.05)).max(0.03);
+                            sticker.rect_norm = [
+                                sticker.drag_start_rect[0],
+                                sticker.drag_start_rect[1],
+                                sticker.drag_start_rect[0] + new_w,
+                                sticker.drag_start_rect[1] + new_h,
+                            ];
+                        }
+                    }
+                }
+            } else {
+                sticker.drag_mode = None;
+            }
+            return;
+        }
+
+        // 2. Drawing / Censor tools (drag directly on image)
+        let tool = self.editor.markup.tool;
+        if matches!(tool, MarkupTool::Text | MarkupTool::Emoji | MarkupTool::Sticker) {
+            return;
+        }
+
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let pressed = ui.input(|i| i.pointer.primary_pressed());
+        let down = ui.input(|i| i.pointer.primary_down());
+        let released = ui.input(|i| i.pointer.primary_released());
+
+        if pressed {
+            if let Some(pos) = pointer {
+                if img_rect.contains(pos) {
+                    let n = to_norm(pos);
+                    self.editor.markup.drag_start_norm = Some(n);
+                    self.editor.markup.drag_current_norm = Some(n);
+                    self.editor.markup.freehand_points_norm.clear();
+                    self.editor.markup.freehand_points_norm.push(n);
+                }
+            }
+        }
+
+        if down && self.editor.markup.drag_start_norm.is_some() {
+            if let Some(pos) = pointer {
+                let n = to_norm(pos);
+                self.editor.markup.drag_current_norm = Some(n);
+                if tool == MarkupTool::Freehand {
+                    let push = self
+                        .editor
+                        .markup
+                        .freehand_points_norm
+                        .last()
+                        .map(|last| (last[0] - n[0]).hypot(last[1] - n[1]) > 0.002)
+                        .unwrap_or(true);
+                    if push {
+                        self.editor.markup.freehand_points_norm.push(n);
+                    }
+                }
+            }
+        }
+
+        // Live preview stroke on canvas
+        if let (Some(start), Some(cur)) = (
+            self.editor.markup.drag_start_norm,
+            self.editor.markup.drag_current_norm,
+        ) {
+            let c = self.editor.markup.color;
+            let col = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
+            let p0 = to_screen(start);
+            let p1 = to_screen(cur);
+            let sw = (self.editor.markup.stroke_width * 0.5).clamp(1.5, 12.0);
+            match tool {
+                MarkupTool::Arrow => {
+                    painter.line_segment([p0, p1], Stroke::new(sw, col));
+                }
+                MarkupTool::Rect => {
+                    painter.rect_stroke(Rect::from_two_pos(p0, p1), 0.0, Stroke::new(sw, col));
+                }
+                MarkupTool::Circle => {
+                    let r = Rect::from_two_pos(p0, p1);
+                    painter.rect_stroke(r, r.width().min(r.height()) * 0.5, Stroke::new(sw, col));
+                }
+                MarkupTool::Freehand => {
+                    let pts: Vec<Pos2> = self
+                        .editor
+                        .markup
+                        .freehand_points_norm
+                        .iter()
+                        .map(|&pt| to_screen(pt))
+                        .collect();
+                    if pts.len() >= 2 {
+                        painter.add(egui::Shape::line(pts, Stroke::new(sw, col)));
+                    }
+                }
+                MarkupTool::Blur | MarkupTool::Pixelate => {
+                    let r = Rect::from_two_pos(p0, p1);
+                    painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(245, 158, 11, 45));
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.5_f32, theme::ACCENT_AMBER));
+                }
+                _ => {}
+            }
+        }
+
+        // Commit stroke on release
+        if released {
+            if let (Some(start), Some(end)) = (
+                self.editor.markup.drag_start_norm.take(),
+                self.editor.markup.drag_current_norm.take(),
+            ) {
+                let pts = std::mem::take(&mut self.editor.markup.freehand_points_norm);
+                if let (Some(cur_img), Some(base)) = (
+                    self.current_display_image(),
+                    self.current_display_image_base(),
+                ) {
+                    let mut rgba = cur_img.to_rgba8();
+                    let (w, h) = (rgba.width() as f32, rgba.height() as f32);
+                    let (x0, y0) = (start[0] * w, start[1] * h);
+                    let (x1, y1) = (end[0] * w, end[1] * h);
+                    let sw = self.editor.markup.stroke_width;
+                    let col = self.editor.markup.color;
+                    match tool {
+                        MarkupTool::Arrow => draw_arrow(&mut rgba, x0, y0, x1, y1, sw, col),
+                        MarkupTool::Rect => draw_rect_outline(&mut rgba, x0, y0, x1, y1, sw, col),
+                        MarkupTool::Circle => draw_ellipse_outline(&mut rgba, x0, y0, x1, y1, sw, col),
+                        MarkupTool::Freehand => {
+                            for pair in pts.windows(2) {
+                                draw_segment(
+                                    &mut rgba,
+                                    pair[0][0] * w,
+                                    pair[0][1] * h,
+                                    pair[1][0] * w,
+                                    pair[1][1] * h,
+                                    sw,
+                                    col,
+                                );
+                            }
+                        }
+                        MarkupTool::Blur => {
+                            apply_blur_region(&mut rgba, x0, y0, x1, y1, self.editor.markup.censor_strength);
+                        }
+                        MarkupTool::Pixelate => {
+                            apply_pixelate_region(
+                                &mut rgba,
+                                x0,
+                                y0,
+                                x1,
+                                y1,
+                                self.editor.markup.censor_strength.round() as u32,
+                            );
+                        }
+                        _ => {}
+                    }
+                    self.editor
+                        .commit_custom(Some(ctx), &base, image::DynamicImage::ImageRgba8(rgba));
+                }
+            }
+        }
+    }
+
+    fn render_v3_modals(&mut self, ctx: &egui::Context) {
+        let v3 = self.lang.tr_v3();
+
+        // 1. AI Background Removal modal
+        if self.bg_remove_modal_open {
+            let mut close = false;
+            egui::Window::new(v3.bg_modal_title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.radio_value(&mut self.bg_remove_solid, false, v3.bg_fill_transparent);
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut self.bg_remove_solid, true, v3.bg_fill_solid);
+                        if self.bg_remove_solid {
+                            ui.color_edit_button_srgb(&mut self.bg_remove_color);
+                        }
+                    });
+
+                    if !bg_remove::is_model_installed() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(v3.bg_first_download_note)
+                                .small()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+
+                    if self.bg_remove_busy {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(&self.bg_remove_status);
+                        });
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.bg_remove_busy,
+                                egui::Button::new(
+                                    egui::RichText::new(v3.btn_remove_bg_run).color(Color32::WHITE),
+                                )
+                                .fill(theme::ACCENT_GREEN),
+                            )
+                            .clicked()
+                        {
+                            if let Some(img) = self.current_display_image() {
+                                self.bg_remove_busy = true;
+                                self.bg_remove_status = "Starting AI background removal...".to_string();
+                                let fill = if self.bg_remove_solid {
+                                    BgFillOption::Solid(self.bg_remove_color)
+                                } else {
+                                    BgFillOption::Transparent
+                                };
+                                bg_remove::remove_background_async(img, fill, self.bg_remove_tx.clone());
+                            }
+                        }
+                        if ui
+                            .add_enabled(!self.bg_remove_busy, egui::Button::new(v3.btn_cancel))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                self.bg_remove_modal_open = false;
+            }
+        }
+
+        // 2. Optimized Export + Privacy (EXIF/GPS strip) modal
+        if self.editor.export.open {
+            let mut close = false;
+            let mut do_export = false;
+            let orig_path = self.current_item().map(|i| i.path.clone());
+            let cur_img = self.current_display_image();
+
+            if let Some(img) = &cur_img {
+                let (w, h) = img.dimensions();
+                let key = (
+                    self.editor.export.format,
+                    self.editor.export.quality,
+                    self.editor.export.strip_metadata,
+                    w,
+                    h,
+                    self.editor.undo_stack.len(),
+                );
+                if self.editor.export.last_estimate_key != Some(key) {
+                    if let Ok(bytes) = encode_export_bytes(
+                        img,
+                        self.editor.export.format,
+                        self.editor.export.quality,
+                        self.editor.export.strip_metadata,
+                        orig_path.as_deref(),
+                    ) {
+                        self.editor.export.estimated_bytes = Some(bytes.len());
+                    }
+                    self.editor.export.last_estimate_key = Some(key);
+                }
+            }
+
+            egui::Window::new(v3.export_title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_min_width(340.0);
+                    ui.horizontal(|ui| {
+                        ui.label(v3.lbl_format);
+                        egui::ComboBox::from_id_salt("export_format_combo")
+                            .selected_text(self.editor.export.format.label())
+                            .show_ui(ui, |ui| {
+                                for f in ExportFormat::ALL {
+                                    ui.selectable_value(&mut self.editor.export.format, f, f.label());
+                                }
+                            });
+                    });
+
+                    if self.editor.export.format.supports_quality() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(v3.lbl_quality);
+                            ui.add(egui::Slider::new(&mut self.editor.export.quality, 10..=100).suffix("%"));
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                    ui.checkbox(&mut self.editor.export.strip_metadata, v3.lbl_strip_exif);
+
+                    ui.add_space(8.0);
+                    if let Some(est) = self.editor.export.estimated_bytes {
+                        ui.label(
+                            egui::RichText::new(format!("{}: {}", v3.lbl_est_size, format_file_size(est as u64)))
+                                .color(theme::ACCENT_AMBER_TEXT)
+                                .strong(),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(v3.btn_export_save).color(Color32::WHITE),
+                                )
+                                .fill(theme::ACCENT_GREEN),
+                            )
+                            .clicked()
+                        {
+                            do_export = true;
+                        }
+                        if ui.button(v3.btn_cancel).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+
+            if do_export {
+                if let (Some(img), Some(orig)) = (cur_img, orig_path) {
+                    let ext = self.editor.export.format.ext();
+                    let stem = orig
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image");
+                    let suggested = format!("{stem}_export.{ext}");
+                    let parent = orig.parent().unwrap_or_else(|| Path::new("."));
+                    if let Some(target) = rfd::FileDialog::new()
+                        .set_directory(parent)
+                        .set_file_name(&suggested)
+                        .add_filter(self.editor.export.format.label(), &[ext])
+                        .save_file()
+                    {
+                        match encode_export_bytes(
+                            &img,
+                            self.editor.export.format,
+                            self.editor.export.quality,
+                            self.editor.export.strip_metadata,
+                            Some(&orig),
+                        ) {
+                            Ok(bytes) => {
+                                if let Err(e) = std::fs::write(&target, &bytes) {
+                                    self.set_toast(format!("Export write error: {e}"), true);
+                                } else {
+                                    self.set_toast(
+                                        format!(
+                                            "{}: {} ({})",
+                                            v3.toast_exported,
+                                            target
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(""),
+                                            format_file_size(bytes.len() as u64)
+                                        ),
+                                        false,
+                                    );
+                                    close = true;
+                                }
+                            }
+                            Err(e) => self.set_toast(e, true),
+                        }
+                    }
+                }
+            }
+            if close {
+                self.editor.export.open = false;
+            }
+        }
+    }
 }
 
 impl eframe::App for ImageViewerApp {
@@ -3536,6 +4663,7 @@ impl eframe::App for ImageViewerApp {
         let pinned = self.current_item().map(|i| i.path.clone());
         self.cache.poll_results(ctx, pinned.as_deref());
         self.gps_map.poll(ctx);
+        self.poll_v3_tasks(ctx);
 
         self.handle_dropped_files(ctx);
         self.handle_global_shortcuts(ctx);
@@ -3545,6 +4673,7 @@ impl eframe::App for ImageViewerApp {
         self.render_bottom_bar(ctx);
         self.render_filmstrip_bar(ctx);
         self.render_info_panel(ctx);
+        self.render_editor_tool_panel(ctx);
 
         match self.view_mode {
             ViewMode::Single => self.render_single_view(ctx),
@@ -3552,6 +4681,7 @@ impl eframe::App for ImageViewerApp {
         }
 
         self.render_modals_and_toasts(ctx);
+        self.render_v3_modals(ctx);
     }
 }
 

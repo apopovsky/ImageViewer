@@ -2,12 +2,16 @@
 
 mod app;
 mod associations;
+mod bg_remove;
 mod cache;
 mod editor;
+mod editor_ops;
 mod i18n;
 mod icon;
 mod map_tile;
 mod media;
+mod ocr;
+mod text_render;
 mod theme;
 mod windows_shell;
 

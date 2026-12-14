@@ -56,6 +56,12 @@ pub enum Icon {
     Close,
     MapPin,
     Search,
+    Sliders,
+    Straighten,
+    Markup,
+    MagicWand,
+    OcrText,
+    Export,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -291,6 +297,62 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let cc = c + Vec2::new(-s * 0.14, -s * 0.14);
             painter.circle_stroke(cc, s * 0.46, stroke);
             painter.line_segment([cc + Vec2::new(s * 0.33, s * 0.33), c + Vec2::new(s * 0.68, s * 0.68)], stroke);
+        }
+        Icon::Sliders => {
+            for (dy, knob_x) in [(-s * 0.46, -s * 0.22), (0.0, s * 0.28), (s * 0.46, -s * 0.08)] {
+                painter.line_segment(
+                    [Pos2::new(c.x - s * 0.72, c.y + dy), Pos2::new(c.x + s * 0.72, c.y + dy)],
+                    thin,
+                );
+                painter.circle_filled(Pos2::new(c.x + knob_x, c.y + dy), s * 0.17, color);
+            }
+        }
+        Icon::Straighten => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 1.45, s * 0.92));
+            painter.rect_stroke(r, Rounding::same(2.0), stroke);
+            painter.line_segment([Pos2::new(c.x - s * 0.62, c.y), Pos2::new(c.x + s * 0.62, c.y)], thin);
+            painter.line_segment([Pos2::new(c.x, c.y - s * 0.25), Pos2::new(c.x, c.y + s * 0.25)], thin);
+        }
+        Icon::Markup => {
+            // Diagonal pencil
+            let p1 = c + Vec2::new(-s * 0.56, s * 0.56);
+            let p2 = c + Vec2::new(s * 0.46, -s * 0.46);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p1, p1 + Vec2::new(s * 0.32, -s * 0.06)], thin);
+            painter.line_segment([p1, p1 + Vec2::new(s * 0.06, -s * 0.32)], thin);
+            painter.circle_filled(p2, s * 0.14, color);
+        }
+        Icon::MagicWand => {
+            painter.line_segment([c + Vec2::new(-s * 0.62, s * 0.62), c + Vec2::new(s * 0.26, -s * 0.26)], stroke);
+            let sp = c + Vec2::new(s * 0.42, -s * 0.42);
+            painter.line_segment([sp + Vec2::new(0.0, -s * 0.30), sp + Vec2::new(0.0, s * 0.30)], thin);
+            painter.line_segment([sp + Vec2::new(-s * 0.30, 0.0), sp + Vec2::new(s * 0.30, 0.0)], thin);
+            painter.circle_filled(c + Vec2::new(-s * 0.25, -s * 0.48), s * 0.10, color);
+        }
+        Icon::OcrText => {
+            let b = s * 0.68;
+            let k = s * 0.28;
+            // Corner brackets
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = c + Vec2::new(sx * b, sy * b);
+                painter.line_segment([corner, corner + Vec2::new(-sx * k, 0.0)], thin);
+                painter.line_segment([corner, corner + Vec2::new(0.0, -sy * k)], thin);
+            }
+            // "T" inside
+            painter.line_segment([Pos2::new(c.x - s * 0.34, c.y - s * 0.28), Pos2::new(c.x + s * 0.34, c.y - s * 0.28)], stroke);
+            painter.line_segment([Pos2::new(c.x, c.y - s * 0.28), Pos2::new(c.x, c.y + s * 0.38)], stroke);
+        }
+        Icon::Export => {
+            let box_r = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.62, c.y - s * 0.05),
+                Pos2::new(c.x + s * 0.62, c.y + s * 0.68),
+            );
+            painter.line_segment([Pos2::new(box_r.min.x, box_r.min.y), Pos2::new(box_r.min.x, box_r.max.y)], stroke);
+            painter.line_segment([Pos2::new(box_r.min.x, box_r.max.y), Pos2::new(box_r.max.x, box_r.max.y)], stroke);
+            painter.line_segment([Pos2::new(box_r.max.x, box_r.max.y), Pos2::new(box_r.max.x, box_r.min.y)], stroke);
+            painter.line_segment([Pos2::new(c.x, c.y + s * 0.28), Pos2::new(c.x, c.y - s * 0.66)], stroke);
+            painter.line_segment([Pos2::new(c.x, c.y - s * 0.66), Pos2::new(c.x - s * 0.28, c.y - s * 0.36)], stroke);
+            painter.line_segment([Pos2::new(c.x, c.y - s * 0.66), Pos2::new(c.x + s * 0.28, c.y - s * 0.36)], stroke);
         }
     }
 }

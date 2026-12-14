@@ -6,6 +6,7 @@ use std::sync::Arc;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, ImageFormat};
 
+use crate::editor_ops::{AdjustState, ExportDialogState, MarkupState, StraightenState};
 use crate::i18n::Language;
 use crate::media::decoder::{dynamic_to_color_image, new_hidden_command};
 
@@ -251,6 +252,10 @@ pub struct ImageEditorState {
     pub is_dirty: bool,
     pub crop: CropOverlayState,
     pub resize: ResizeDialogState,
+    pub adjust: AdjustState,
+    pub straighten: StraightenState,
+    pub markup: MarkupState,
+    pub export: ExportDialogState,
 }
 
 impl Default for ImageEditorState {
@@ -262,6 +267,10 @@ impl Default for ImageEditorState {
             is_dirty: false,
             crop: CropOverlayState::default(),
             resize: ResizeDialogState::default(),
+            adjust: AdjustState::default(),
+            straighten: StraightenState::default(),
+            markup: MarkupState::default(),
+            export: ExportDialogState::default(),
         }
     }
 }
@@ -275,10 +284,30 @@ impl ImageEditorState {
         self.crop.active = false;
         self.crop.reset();
         self.resize.open = false;
+        self.adjust.reset();
+        self.straighten.reset();
+        self.markup.reset();
+        self.export.open = false;
+    }
+
+    pub fn close_interactive_tools(&mut self) {
+        self.crop.active = false;
+        self.crop.reset();
+        self.adjust.reset();
+        self.straighten.reset();
+        self.markup.reset();
+    }
+
+    pub fn has_canvas_tool_active(&self) -> bool {
+        self.crop.active || self.markup.active
     }
 
     pub fn active_image<'a>(&'a self, base: &'a Arc<DynamicImage>) -> &'a Arc<DynamicImage> {
         self.working_image.as_ref().unwrap_or(base)
+    }
+
+    pub fn commit_custom(&mut self, ctx: Option<&egui::Context>, base: &Arc<DynamicImage>, new_img: DynamicImage) {
+        self.commit_edit(ctx, base, new_img);
     }
 
     fn commit_edit(&mut self, ctx: Option<&egui::Context>, base: &Arc<DynamicImage>, new_img: DynamicImage) {
