@@ -796,7 +796,7 @@ pub fn encode_export_bytes(
     let mut buf = Vec::new();
     match format {
         ExportFormat::Jpeg => {
-            let rgb = img.to_rgb8();
+            let rgb = crate::editor::flatten_to_rgb_white(img);
             let mut cursor = Cursor::new(&mut buf);
             let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
                 &mut cursor,

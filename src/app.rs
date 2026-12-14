@@ -15,8 +15,8 @@ use crate::associations::{
 use crate::bg_remove::{self, BgFillOption, BgRemoveEvent};
 use crate::cache::{MediaCache, ThumbStatus};
 use crate::editor::{
-    crop_rect_pixels, save_copy_dialog, save_overwrite, CropAspect, CropDragMode,
-    ImageEditorState, ResizeFilter,
+    crop_rect_pixels, image_has_transparency, save_copy_dialog, save_overwrite, save_image_to_path,
+    CropAspect, CropDragMode, ImageEditorState, ResizeFilter,
 };
 use crate::editor_ops::{
     apply_adjustments, apply_blur_region, apply_pixelate_region, build_text_or_emoji_sticker,
@@ -33,7 +33,7 @@ use crate::media::{
     SortOrder,
 };
 use crate::ocr;
-use crate::text_render::EMOJI_PALETTE;
+use crate::text_render::{render_text_bitmap, EMOJI_CATEGORIES};
 use crate::theme::{self, Icon, RgbHistogram};
 use crate::windows_shell::{
     copy_image_to_clipboard, copy_text_to_clipboard, find_registered_editors, launch_with_app,
@@ -150,6 +150,9 @@ pub struct ImageViewerApp {
     ocr_busy: bool,
     ocr_tx: Sender<Result<String, String>>,
     ocr_rx: Receiver<Result<String, String>>,
+    emoji_tex_cache: HashMap<String, egui::TextureHandle>,
+    emoji_category_idx: usize,
+    emoji_search: String,
 }
 
 impl ImageViewerApp {
@@ -211,6 +214,9 @@ impl ImageViewerApp {
             ocr_busy: false,
             ocr_tx,
             ocr_rx,
+            emoji_tex_cache: HashMap::new(),
+            emoji_category_idx: 0,
+            emoji_search: String::new(),
         };
 
         if let Some(target) = initial_target {
@@ -432,6 +438,41 @@ impl ImageViewerApp {
         let Some(img) = self.current_display_image() else {
             return;
         };
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let no_alpha_format = matches!(ext.as_str(), "jpg" | "jpeg" | "jfif" | "bmp");
+        if no_alpha_format && image_has_transparency(&img) {
+            // Preserve transparency by saving as .png alongside the original JPEG/BMP
+            let png_path = path.with_extension("png");
+            match save_image_to_path(&img, &png_path) {
+                Ok(()) => {
+                    self.editor.reset();
+                    if let Some(parent) = png_path.parent() {
+                        if self.current_dir.as_deref() == Some(parent) {
+                            self.load_directory(parent, Some(&png_path));
+                        }
+                    }
+                    let fname = png_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image.png");
+                    let msg = if self.lang == Language::Spanish {
+                        format!("JPG no soporta transparencia — guardado como {fname}")
+                    } else {
+                        format!("JPG does not support transparency — saved as {fname}")
+                    };
+                    self.set_toast(msg, false);
+                    ctx.request_repaint();
+                }
+                Err(e) => self.set_toast(e, true),
+            }
+            return;
+        }
+
         match save_overwrite(&img, &path) {
             Ok(()) => {
                 self.editor.reset();
@@ -1047,6 +1088,11 @@ impl ImageViewerApp {
                                         {
                                             if let Some(item_path) = self.current_item().map(|i| i.path.clone()) {
                                                 self.editor.export.open_for_path(&item_path);
+                                                if let Some(img) = self.current_display_image() {
+                                                    if image_has_transparency(&img) {
+                                                        self.editor.export.format = ExportFormat::Png;
+                                                    }
+                                                }
                                             }
                                         }
                                     });
@@ -3733,6 +3779,23 @@ impl ImageViewerApp {
 
     // ── v0.3.0 Studio Editor, AI Background Removal, OCR & Optimized Export ───
 
+    fn get_or_render_emoji_tex(&mut self, ctx: &egui::Context, glyph: &str) -> Option<egui::TextureId> {
+        if let Some(tex) = self.emoji_tex_cache.get(glyph) {
+            return Some(tex.id());
+        }
+        let bmp = render_text_bitmap(glyph, 40.0, [255, 255, 255, 255], true).ok()?;
+        let [w, h] = [bmp.width() as usize, bmp.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied([w, h], bmp.as_raw());
+        let tex = ctx.load_texture(
+            format!("color_emoji_{glyph}"),
+            color,
+            egui::TextureOptions::LINEAR,
+        );
+        let id = tex.id();
+        self.emoji_tex_cache.insert(glyph.to_string(), tex);
+        Some(id)
+    }
+
     fn poll_v3_tasks(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.bg_remove_rx.try_recv() {
             match ev {
@@ -4095,55 +4158,146 @@ impl ImageViewerApp {
         }
 
         if cur_tool == MarkupTool::Emoji {
+            let search_hint = if self.lang == Language::Spanish {
+                "Buscar emoji (ej. fuego, feliz, mate)..."
+            } else {
+                "Search emoji (e.g. fire, happy, heart)..."
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.emoji_search)
+                    .hint_text(search_hint)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.add_space(4.0);
+
+            // Category tabs (rendered in full color via Direct2D!)
+            if self.emoji_search.trim().is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                    for (cat_idx, cat) in EMOJI_CATEGORIES.iter().enumerate() {
+                        let selected = self.emoji_category_idx == cat_idx;
+                        let tip = if self.lang == Language::Spanish {
+                            cat.name_es
+                        } else {
+                            cat.name_en
+                        };
+                        let tex_id = self.get_or_render_emoji_tex(ctx, cat.icon);
+                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                        if selected || resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                Rounding::same(5.0),
+                                if selected {
+                                    theme::ACCENT_AMBER_FILL
+                                } else {
+                                    theme::BG_CONTROL_HOVER
+                                },
+                            );
+                        }
+                        if selected {
+                            ui.painter().rect_stroke(
+                                rect,
+                                Rounding::same(5.0),
+                                Stroke::new(1.0_f32, theme::ACCENT_AMBER_STROKE),
+                            );
+                        }
+                        if let Some(tid) = tex_id {
+                            ui.painter().image(
+                                tid,
+                                rect.shrink(3.0),
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        if resp.on_hover_text(tip).clicked() {
+                            self.emoji_category_idx = cat_idx;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
+            // Collect emojis to display (search across all categories or show active category)
+            let q = self.emoji_search.trim().to_ascii_lowercase();
+            let mut visible_glyphs: Vec<&'static str> = Vec::new();
+            if q.is_empty() {
+                let idx = self.emoji_category_idx.min(EMOJI_CATEGORIES.len().saturating_sub(1));
+                for item in EMOJI_CATEGORIES[idx].items {
+                    visible_glyphs.push(item.glyph);
+                }
+            } else {
+                for cat in EMOJI_CATEGORIES {
+                    for item in cat.items {
+                        if item.keywords.contains(&q) || item.glyph.contains(&q) {
+                            visible_glyphs.push(item.glyph);
+                        }
+                    }
+                }
+            }
+
+            let mut clicked_emoji: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("color_emoji_grid_scroll")
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("emoji_palette_grid")
+                        .num_columns(6)
+                        .spacing(Vec2::new(4.0, 4.0))
+                        .show(ui, |ui| {
+                            for (idx, glyph) in visible_glyphs.iter().enumerate() {
+                                let tex_id = self.get_or_render_emoji_tex(ctx, glyph);
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        Rounding::same(6.0),
+                                        theme::BG_CONTROL_HOVER,
+                                    );
+                                }
+                                if let Some(tid) = tex_id {
+                                    ui.painter().image(
+                                        tid,
+                                        rect.shrink(3.0),
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
+                                if resp.clicked() {
+                                    clicked_emoji = Some((*glyph).to_string());
+                                }
+                                if (idx + 1) % 6 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.editor.markup.emoji_input)
                         .desired_width(64.0),
                 );
                 if ui.button(v3.btn_place_emoji).clicked() {
-                    if let Some(img) = self.current_display_image() {
-                        let (cw, ch) = img.dimensions();
-                        match build_text_or_emoji_sticker(
-                            &self.editor.markup.emoji_input,
-                            self.editor.markup.emoji_size,
-                            [255, 255, 255, 255],
-                            true,
-                        ) {
-                            Ok(bmp) => self.editor.markup.place_sticker_image(bmp, cw, ch),
-                            Err(e) => self.set_toast(e, true),
-                        }
-                    }
+                    clicked_emoji = Some(self.editor.markup.emoji_input.clone());
                 }
             });
-            ui.add_space(4.0);
-            egui::Grid::new("emoji_palette_grid")
-                .num_columns(6)
-                .spacing(Vec2::new(3.0, 3.0))
-                .show(ui, |ui| {
-                    for (idx, emoji) in EMOJI_PALETTE.iter().enumerate() {
-                        if ui
-                            .add(egui::Button::new(egui::RichText::new(*emoji).size(16.0)).min_size(Vec2::splat(34.0)))
-                            .clicked()
-                        {
-                            self.editor.markup.emoji_input = (*emoji).to_string();
-                            if let Some(img) = self.current_display_image() {
-                                let (cw, ch) = img.dimensions();
-                                match build_text_or_emoji_sticker(
-                                    emoji,
-                                    self.editor.markup.emoji_size,
-                                    [255, 255, 255, 255],
-                                    true,
-                                ) {
-                                    Ok(bmp) => self.editor.markup.place_sticker_image(bmp, cw, ch),
-                                    Err(e) => self.set_toast(e, true),
-                                }
-                            }
-                        }
-                        if (idx + 1) % 6 == 0 {
-                            ui.end_row();
-                        }
+
+            if let Some(emoji) = clicked_emoji {
+                self.editor.markup.emoji_input = emoji.clone();
+                if let Some(img) = self.current_display_image() {
+                    let (cw, ch) = img.dimensions();
+                    match build_text_or_emoji_sticker(
+                        &emoji,
+                        self.editor.markup.emoji_size,
+                        [255, 255, 255, 255],
+                        true,
+                    ) {
+                        Ok(bmp) => self.editor.markup.place_sticker_image(bmp, cw, ch),
+                        Err(e) => self.set_toast(e, true),
                     }
-                });
+                }
+            }
         }
 
         if cur_tool == MarkupTool::Sticker {

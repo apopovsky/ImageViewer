@@ -256,11 +256,12 @@ fn run_remove_background(
             let eff_a = (sp[3] as f32 / 255.0) * m;
             match fill {
                 BgFillOption::Transparent => {
-                    out.put_pixel(
-                        x,
-                        y,
-                        Rgba([sp[0], sp[1], sp[2], (eff_a * 255.0).round() as u8]),
-                    );
+                    let a_u8 = (eff_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    if a_u8 == 0 {
+                        out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                    } else {
+                        out.put_pixel(x, y, Rgba([sp[0], sp[1], sp[2], a_u8]));
+                    }
                 }
                 BgFillOption::Solid([br, bg, bb]) => {
                     let inv = 1.0 - eff_a;

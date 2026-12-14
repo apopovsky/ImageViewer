@@ -426,6 +426,32 @@ pub fn crop_rect_pixels(img_w: u32, img_h: u32, rect_norm: [f32; 4]) -> (u32, u3
     (x, y, w, h)
 }
 
+pub fn image_has_transparency(img: &DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    let rgba = img.to_rgba8();
+    rgba.pixels().any(|p| p[3] < 255)
+}
+
+pub fn flatten_to_rgb_white(img: &DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = image::RgbImage::new(w, h);
+    for (x, y, p) in rgba.enumerate_pixels() {
+        let a = p[3] as f32 / 255.0;
+        let inv = 1.0 - a;
+        let r = (p[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
+        let g = (p[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
+        let b = (p[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
+        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+    }
+    rgb
+}
+
 pub fn save_image_to_path(img: &DynamicImage, path: &Path) -> Result<(), String> {
     let ext = path
         .extension()
@@ -437,7 +463,7 @@ pub fn save_image_to_path(img: &DynamicImage, path: &Path) -> Result<(), String>
         "jpg" | "jpeg" | "jfif" => {
             let file = File::create(path).map_err(|e| format!("Could not create file: {e}"))?;
             let mut writer = BufWriter::new(file);
-            let rgb = img.to_rgb8();
+            let rgb = flatten_to_rgb_white(img);
             let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92);
             encoder
                 .encode_image(&rgb)
@@ -540,9 +566,17 @@ pub fn save_copy_dialog(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "png".to_string());
 
-    let default_ext = match orig_ext.as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" => orig_ext.as_str(),
-        _ => "png",
+    let has_alpha = image_has_transparency(img);
+    let default_ext = if has_alpha {
+        match orig_ext.as_str() {
+            "png" | "webp" | "tif" | "tiff" => orig_ext.as_str(),
+            _ => "png",
+        }
+    } else {
+        match orig_ext.as_str() {
+            "jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff" => orig_ext.as_str(),
+            _ => "png",
+        }
     };
     let suggested = format!("{stem}{}.{default_ext}", lang.edited_file_suffix());
 
