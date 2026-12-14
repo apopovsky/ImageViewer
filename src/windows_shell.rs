@@ -380,13 +380,46 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 pub fn open_url(url: &str) -> Result<(), String> {
-    let mut cmd = Command::new("cmd");
     #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-    cmd.args(["/C", "start", "", url])
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Could not open browser: {e}"))
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: usize,
+                lpOperation: *const u16,
+                lpFile: *const u16,
+                lpParameters: *const u16,
+                lpDirectory: *const u16,
+                nShowCmd: i32,
+            ) -> isize;
+        }
+        let to_wide = |s: &str| -> Vec<u16> {
+            OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let op = to_wide("open");
+        let target = to_wide(url);
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("Could not open browser (ShellExecuteW error {rc})"))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("Unsupported platform".to_string())
+    }
 }
 
 pub fn move_to_trash(path: &Path) -> Result<(), String> {

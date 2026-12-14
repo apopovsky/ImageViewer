@@ -6,7 +6,9 @@ mod cache;
 mod editor;
 mod i18n;
 mod icon;
+mod map_tile;
 mod media;
+mod theme;
 mod windows_shell;
 
 use std::path::PathBuf;
@@ -55,38 +57,46 @@ fn configure_fonts_and_style(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 
     let mut style = (*ctx.style()).clone();
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(14.5));
-    style.text_styles.insert(TextStyle::Heading, FontId::proportional(19.0));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
+    style.text_styles.insert(TextStyle::Heading, FontId::proportional(17.5));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
 
-    style.spacing.button_padding = egui::Vec2::new(10.0, 6.0);
-    style.spacing.item_spacing = egui::Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = egui::Vec2::new(10.0, 5.5);
+    style.spacing.item_spacing = egui::Vec2::new(7.0, 6.0);
 
     style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = Color32::from_rgb(28, 30, 36);
-    style.visuals.window_fill = Color32::from_rgb(34, 37, 45);
-    style.visuals.extreme_bg_color = Color32::from_rgb(18, 20, 25);
+    style.visuals.panel_fill = theme::BG_PANEL;
+    style.visuals.window_fill = theme::BG_CARD;
+    style.visuals.extreme_bg_color = theme::BG_CANVAS;
+    style.visuals.faint_bg_color = Color32::from_rgb(30, 30, 36);
     style.visuals.window_rounding = egui::Rounding::same(10.0);
-    style.visuals.window_stroke = egui::Stroke::new(1.0_f32, Color32::from_rgb(60, 65, 78));
-    style.visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-    style.visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(28, 30, 36);
+    style.visuals.window_stroke = egui::Stroke::new(1.0_f32, theme::BORDER_STRONG);
+    style.visuals.selection.bg_fill = theme::ACCENT_AMBER_FILL;
+    style.visuals.selection.stroke = egui::Stroke::new(1.0_f32, theme::ACCENT_AMBER);
+    style.visuals.hyperlink_color = theme::ACCENT_AMBER_TEXT;
+    style.visuals.widgets.noninteractive.bg_fill = theme::BG_PANEL;
+    style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE);
     style.visuals.widgets.noninteractive.fg_stroke =
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(218, 224, 234));
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(43, 47, 58);
-    style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 47, 58);
+        egui::Stroke::new(1.0_f32, theme::TEXT_PRIMARY);
+    style.visuals.widgets.inactive.bg_fill = theme::BG_CONTROL;
+    style.visuals.widgets.inactive.weak_bg_fill = theme::BG_CONTROL;
     style.visuals.widgets.inactive.bg_stroke =
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(56, 61, 74));
+        egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE);
     style.visuals.widgets.inactive.fg_stroke =
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(235, 240, 248));
-    style.visuals.widgets.inactive.rounding = egui::Rounding::same(7.0);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(56, 62, 76);
-    style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 62, 76);
+        egui::Stroke::new(1.0_f32, theme::TEXT_PRIMARY);
+    style.visuals.widgets.inactive.rounding = egui::Rounding::same(6.0);
+    style.visuals.widgets.hovered.bg_fill = theme::BG_CONTROL_HOVER;
+    style.visuals.widgets.hovered.weak_bg_fill = theme::BG_CONTROL_HOVER;
     style.visuals.widgets.hovered.bg_stroke =
-        egui::Stroke::new(1.0_f32, Color32::from_rgb(96, 130, 196));
-    style.visuals.widgets.hovered.rounding = egui::Rounding::same(7.0);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(66, 74, 92);
-    style.visuals.widgets.active.rounding = egui::Rounding::same(7.0);
+        egui::Stroke::new(1.0_f32, theme::BORDER_STRONG);
+    style.visuals.widgets.hovered.fg_stroke =
+        egui::Stroke::new(1.0_f32, Color32::WHITE);
+    style.visuals.widgets.hovered.rounding = egui::Rounding::same(6.0);
+    style.visuals.widgets.active.bg_fill = theme::ACCENT_AMBER_FILL;
+    style.visuals.widgets.active.bg_stroke =
+        egui::Stroke::new(1.0_f32, theme::ACCENT_AMBER);
+    style.visuals.widgets.active.rounding = egui::Rounding::same(6.0);
     ctx.set_style(style);
 }
 

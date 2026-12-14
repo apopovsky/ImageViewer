@@ -40,7 +40,7 @@ The binary will be at `target/release/ImageViewer.exe`.
 - `Ctrl+Wheel` / `+` / `-` / `0` / `1`: Zoom, Fit, 100%
 - `Space`: Play / pause video or animation
 - `C` / `Ctrl+E` / `Ctrl+L` / `Ctrl+R` / `Ctrl+Z` / `Ctrl+S`: Crop, resize, rotate, undo, save
-- `I` / `T` / `F11` / `Del`: Info panel, transparency grid, fullscreen, Recycle Bin
+- `I` / `F` / `T` / `F11` / `Del`: Info panel, bottom filmstrip, transparency grid, fullscreen, Recycle Bin
 
 ## Support
 

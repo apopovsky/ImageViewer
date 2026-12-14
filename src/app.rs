@@ -17,12 +17,14 @@ use crate::editor::{
     ImageEditorState, ResizeFilter,
 };
 use crate::i18n::{self, Language};
+use crate::map_tile::{GpsMapCache, MapState};
 use crate::media::decoder::DecodedMedia;
 use crate::media::video::{format_duration, VideoPlayer};
 use crate::media::{
     format_file_size, format_system_time, scan_directory, sort_items, MediaItem, MediaKind,
     SortOrder,
 };
+use crate::theme::{self, Icon, RgbHistogram};
 use crate::windows_shell::{
     copy_image_to_clipboard, copy_text_to_clipboard, find_registered_editors, launch_with_app,
     move_to_trash, open_url, open_with_system_dialog, reveal_in_explorer, RegisteredApp,
@@ -96,8 +98,12 @@ pub struct ImageViewerApp {
     last_wheel_nav: Instant,
     show_checkerboard: bool,
     show_info_panel: bool,
+    show_filmstrip: bool,
+    filmstrip_scroll_to_selected: bool,
     is_fullscreen: bool,
     metadata_search: String,
+    gps_map: GpsMapCache,
+    histogram_cache: Option<(PathBuf, usize, bool, RgbHistogram)>,
 
     // Animation (GIF / animated WebP)
     anim_frame_idx: usize,
@@ -146,8 +152,12 @@ impl ImageViewerApp {
             last_wheel_nav: Instant::now(),
             show_checkerboard: false,
             show_info_panel: false,
+            show_filmstrip: true,
+            filmstrip_scroll_to_selected: false,
             is_fullscreen: false,
             metadata_search: String::new(),
+            gps_map: GpsMapCache::new(),
+            histogram_cache: None,
 
             anim_frame_idx: 0,
             anim_last_advance: Instant::now(),
@@ -292,6 +302,7 @@ impl ImageViewerApp {
             return;
         }
         self.current_index = Some(idx);
+        self.filmstrip_scroll_to_selected = true;
         self.editor.reset();
         self.fit_mode = true;
         self.zoom = 1.0;
@@ -623,6 +634,12 @@ impl ImageViewerApp {
         if ctx.input(|i| i.key_pressed(Key::I)) {
             self.show_info_panel = !self.show_info_panel;
         }
+        if ctx.input(|i| i.key_pressed(Key::F) && !i.modifiers.ctrl) {
+            self.show_filmstrip = !self.show_filmstrip;
+            if self.show_filmstrip {
+                self.filmstrip_scroll_to_selected = true;
+            }
+        }
         if ctx.input(|i| i.key_pressed(Key::T)) {
             self.show_checkerboard = !self.show_checkerboard;
         }
@@ -719,17 +736,20 @@ impl ImageViewerApp {
 
     fn render_language_menu(&mut self, ui: &mut egui::Ui) {
         let t = self.lang.tr();
-        let label = format!("🌐 {}", self.lang.short_label());
+        let label = format!("{} ▾", self.lang.short_label());
         let mut chosen: Option<Language> = None;
-        ui.menu_button(label, |ui| {
-            ui.set_min_width(140.0);
-            for lang in Language::ALL {
-                if ui.selectable_label(lang == self.lang, lang.display_name()).clicked() {
-                    chosen = Some(lang);
-                    ui.close_menu();
+        ui.menu_button(
+            egui::RichText::new(label).size(12.5).color(theme::TEXT_SECONDARY),
+            |ui| {
+                ui.set_min_width(140.0);
+                for lang in Language::ALL {
+                    if ui.selectable_label(lang == self.lang, lang.display_name()).clicked() {
+                        chosen = Some(lang);
+                        ui.close_menu();
+                    }
                 }
-            }
-        })
+            },
+        )
         .response
         .on_hover_text(t.tip_language);
 
@@ -746,18 +766,17 @@ impl ImageViewerApp {
         egui::TopBottomPanel::top("top_toolbar")
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(27, 29, 36))
+                    .fill(theme::BG_PANEL)
                     .inner_margin(egui::Margin::symmetric(14.0, 8.0))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 49, 58))),
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(7.0, 6.0);
-                ui.spacing_mut().button_padding = Vec2::new(10.0, 6.0);
-                let btn_h = 32.0;
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                let btn_h = 30.0;
 
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(t.btn_open).min_size(Vec2::new(0.0, btn_h)))
+                    // Left group: Open + segmented [Single | Gallery]
+                    if theme::icon_label_button(ui, Icon::FolderOpen, t.lbl_open_short, btn_h, false, true)
                         .on_hover_text(t.tip_open)
                         .clicked()
                     {
@@ -767,108 +786,135 @@ impl ImageViewerApp {
                     }
 
                     if !self.items.is_empty() {
-                        let is_gallery = self.view_mode == ViewMode::Gallery;
-                        let label = if is_gallery {
-                            t.btn_view_image
-                        } else {
-                            t.btn_view_gallery
-                        };
-                        let btn = egui::Button::new(label)
-                            .min_size(Vec2::new(0.0, btn_h))
-                            .fill(if is_gallery {
-                                Color32::from_rgb(37, 99, 235)
-                            } else {
-                                Color32::from_rgb(43, 47, 58)
+                        ui.add_space(4.0);
+                        egui::Frame::none()
+                            .fill(theme::BG_SEGMENT_TRACK)
+                            .rounding(Rounding::same(7.0))
+                            .inner_margin(egui::Margin::same(2.0))
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                                ui.horizontal(|ui| {
+                                    let is_single = self.view_mode == ViewMode::Single;
+                                    if theme::icon_label_button(
+                                        ui,
+                                        Icon::SingleView,
+                                        t.lbl_single_short,
+                                        btn_h - 4.0,
+                                        is_single,
+                                        false,
+                                    )
+                                    .on_hover_text(t.tip_toggle_gallery)
+                                    .clicked()
+                                        && !is_single
+                                    {
+                                        self.view_mode = ViewMode::Single;
+                                    }
+                                    if theme::icon_label_button(
+                                        ui,
+                                        Icon::GalleryGrid,
+                                        t.lbl_gallery_short,
+                                        btn_h - 4.0,
+                                        !is_single,
+                                        false,
+                                    )
+                                    .on_hover_text(t.tip_toggle_gallery)
+                                    .clicked()
+                                        && is_single
+                                    {
+                                        self.switch_to_gallery();
+                                    }
+                                });
                             });
-                        if ui
-                            .add(btn)
-                            .on_hover_text(t.tip_toggle_gallery)
-                            .clicked()
-                        {
-                            if is_gallery {
-                                self.view_mode = ViewMode::Single;
-                            } else {
-                                self.switch_to_gallery();
-                            }
-                        }
                     }
 
                     if self.view_mode == ViewMode::Single && self.current_item().is_some() {
                         let is_video = self.current_item().map(|i| i.kind.is_video()).unwrap_or(false);
                         if !is_video {
-                            ui.separator();
-                            if ui
-                                .add(egui::Button::new("↺").min_size(Vec2::new(34.0, btn_h)))
-                                .on_hover_text(t.tip_rotate_ccw)
-                                .clicked()
-                            {
-                                if let Some(base) = self.current_display_image_base() {
-                                    self.editor.rotate_90_ccw(Some(ctx), &base);
-                                }
-                            }
-                            if ui
-                                .add(egui::Button::new("↻").min_size(Vec2::new(34.0, btn_h)))
-                                .on_hover_text(t.tip_rotate_cw)
-                                .clicked()
-                            {
-                                if let Some(base) = self.current_display_image_base() {
-                                    self.editor.rotate_90_cw(Some(ctx), &base);
-                                }
-                            }
-                            if ui
-                                .add(egui::Button::new("⇄").min_size(Vec2::new(34.0, btn_h)))
-                                .on_hover_text(t.tip_flip_h)
-                                .clicked()
-                            {
-                                if let Some(base) = self.current_display_image_base() {
-                                    self.editor.flip_horizontal(Some(ctx), &base);
-                                }
-                            }
-                            if ui
-                                .add(egui::Button::new("⇅").min_size(Vec2::new(34.0, btn_h)))
-                                .on_hover_text(t.tip_flip_v)
-                                .clicked()
-                            {
-                                if let Some(base) = self.current_display_image_base() {
-                                    self.editor.flip_vertical(Some(ctx), &base);
-                                }
-                            }
-
-                            let crop_btn = egui::Button::new(t.btn_crop)
-                                .min_size(Vec2::new(0.0, btn_h))
-                                .fill(if self.editor.crop.active {
-                                    Color32::from_rgb(37, 99, 235)
-                                } else {
-                                    Color32::from_rgb(43, 47, 58)
+                            ui.add_space(10.0);
+                            // Segmented Studio Pro quick-edit group
+                            egui::Frame::none()
+                                .fill(theme::BG_SEGMENT_TRACK)
+                                .rounding(Rounding::same(7.0))
+                                .inner_margin(egui::Margin::symmetric(3.0, 2.0))
+                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                                    ui.horizontal(|ui| {
+                                        let tool_sz = Vec2::new(30.0, btn_h - 4.0);
+                                        if theme::icon_button(ui, Icon::RotateLeft, tool_sz, false, false)
+                                            .on_hover_text(t.tip_rotate_ccw)
+                                            .clicked()
+                                        {
+                                            if let Some(base) = self.current_display_image_base() {
+                                                self.editor.rotate_90_ccw(Some(ctx), &base);
+                                            }
+                                        }
+                                        if theme::icon_button(ui, Icon::RotateRight, tool_sz, false, false)
+                                            .on_hover_text(t.tip_rotate_cw)
+                                            .clicked()
+                                        {
+                                            if let Some(base) = self.current_display_image_base() {
+                                                self.editor.rotate_90_cw(Some(ctx), &base);
+                                            }
+                                        }
+                                        ui.add_space(2.0);
+                                        if theme::icon_button(ui, Icon::FlipH, tool_sz, false, false)
+                                            .on_hover_text(t.tip_flip_h)
+                                            .clicked()
+                                        {
+                                            if let Some(base) = self.current_display_image_base() {
+                                                self.editor.flip_horizontal(Some(ctx), &base);
+                                            }
+                                        }
+                                        if theme::icon_button(ui, Icon::FlipV, tool_sz, false, false)
+                                            .on_hover_text(t.tip_flip_v)
+                                            .clicked()
+                                        {
+                                            if let Some(base) = self.current_display_image_base() {
+                                                self.editor.flip_vertical(Some(ctx), &base);
+                                            }
+                                        }
+                                        ui.add_space(2.0);
+                                        if theme::icon_button(
+                                            ui,
+                                            Icon::Crop,
+                                            tool_sz,
+                                            self.editor.crop.active,
+                                            false,
+                                        )
+                                        .on_hover_text(t.tip_crop)
+                                        .clicked()
+                                        {
+                                            self.editor.crop.active = !self.editor.crop.active;
+                                            if self.editor.crop.active {
+                                                self.editor.crop.reset();
+                                                self.fit_mode = true;
+                                                self.pan = Vec2::ZERO;
+                                            }
+                                        }
+                                        if theme::icon_button(ui, Icon::Resize, tool_sz, self.editor.resize.open, false)
+                                            .on_hover_text(t.tip_resize)
+                                            .clicked()
+                                        {
+                                            if let Some(img) = self.current_display_image() {
+                                                let (w, h) = img.dimensions();
+                                                self.editor.resize.open_with_dims(w, h);
+                                            }
+                                        }
+                                    });
                                 });
-                            if ui.add(crop_btn).on_hover_text(t.tip_crop).clicked() {
-                                self.editor.crop.active = !self.editor.crop.active;
-                                if self.editor.crop.active {
-                                    self.editor.crop.reset();
-                                    self.fit_mode = true;
-                                    self.pan = Vec2::ZERO;
-                                }
-                            }
-
-                            if ui
-                                .add(egui::Button::new(t.btn_resize).min_size(Vec2::new(0.0, btn_h)))
-                                .on_hover_text(t.tip_resize)
-                                .clicked()
-                            {
-                                if let Some(img) = self.current_display_image() {
-                                    let (w, h) = img.dimensions();
-                                    self.editor.resize.open_with_dims(w, h);
-                                }
-                            }
                         }
 
                         if self.editor.is_dirty {
-                            ui.separator();
+                            ui.add_space(6.0);
                             if ui
                                 .add(
-                                    egui::Button::new(t.btn_save_copy)
-                                        .min_size(Vec2::new(0.0, btn_h))
-                                        .fill(Color32::from_rgb(28, 125, 76)),
+                                    egui::Button::new(
+                                        egui::RichText::new(t.btn_save_copy).color(Color32::WHITE),
+                                    )
+                                    .min_size(Vec2::new(0.0, btn_h))
+                                    .fill(theme::ACCENT_GREEN),
                                 )
                                 .on_hover_text(t.tip_save_copy)
                                 .clicked()
@@ -877,24 +923,26 @@ impl ImageViewerApp {
                             }
                             if ui
                                 .add(
-                                    egui::Button::new(t.btn_overwrite)
-                                        .min_size(Vec2::new(0.0, btn_h))
-                                        .fill(Color32::from_rgb(37, 99, 235)),
+                                    egui::Button::new(
+                                        egui::RichText::new(t.btn_overwrite)
+                                            .color(Color32::from_rgb(18, 16, 12))
+                                            .strong(),
+                                    )
+                                    .min_size(Vec2::new(0.0, btn_h))
+                                    .fill(theme::ACCENT_AMBER),
                                 )
                                 .on_hover_text(t.tip_overwrite)
                                 .clicked()
                             {
                                 self.perform_save_overwrite(ctx);
                             }
-                            if ui
-                                .add(egui::Button::new("↩").min_size(Vec2::new(34.0, btn_h)))
+                            if theme::icon_button(ui, Icon::Undo, Vec2::new(30.0, btn_h), false, false)
                                 .on_hover_text(t.tip_undo)
                                 .clicked()
                             {
                                 self.editor.undo(Some(ctx));
                             }
-                            if ui
-                                .add(egui::Button::new("✖").min_size(Vec2::new(34.0, btn_h)))
+                            if theme::icon_button(ui, Icon::Close, Vec2::new(30.0, btn_h), false, true)
                                 .on_hover_text(t.tip_discard)
                                 .clicked()
                             {
@@ -902,12 +950,11 @@ impl ImageViewerApp {
                             }
                         }
 
-                        // Right side actions: Language, Assoc, Delete, Info, Copy, Open With
+                        // Right side actions: Language, Settings/Assoc, Trash, Info, Copy, Open With
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             self.render_language_menu(ui);
 
-                            if ui
-                                .add(egui::Button::new(t.btn_associate).min_size(Vec2::new(0.0, btn_h)))
+                            if theme::icon_button(ui, Icon::Settings, Vec2::new(30.0, btn_h), false, false)
                                 .on_hover_text(t.tip_associate)
                                 .clicked()
                             {
@@ -916,34 +963,38 @@ impl ImageViewerApp {
 
                             if let Some(item_path) = self.current_item().map(|i| i.path.clone()) {
                                 let editors = self.get_editors_for(&item_path);
-                                if ui
-                                    .add(egui::Button::new("🗑").min_size(Vec2::new(36.0, btn_h)))
+                                if theme::icon_button(ui, Icon::Trash, Vec2::new(30.0, btn_h), false, true)
                                     .on_hover_text(t.tip_delete)
                                     .clicked()
                                 {
                                     self.open_delete_confirm(item_path.clone());
                                 }
 
-                                let info_btn = egui::Button::new(t.btn_info)
-                                    .min_size(Vec2::new(0.0, btn_h))
-                                    .fill(if self.show_info_panel {
-                                        Color32::from_rgb(37, 99, 235)
-                                    } else {
-                                        Color32::from_rgb(43, 47, 58)
-                                    });
-                                if ui
-                                    .add(info_btn)
-                                    .on_hover_text(t.tip_info)
-                                    .clicked()
+                                if theme::icon_label_button(
+                                    ui,
+                                    Icon::Info,
+                                    t.lbl_info_short,
+                                    btn_h,
+                                    self.show_info_panel,
+                                    false,
+                                )
+                                .on_hover_text(t.tip_info)
+                                .clicked()
                                 {
                                     self.show_info_panel = !self.show_info_panel;
                                 }
 
                                 if !is_video
-                                    && ui
-                                        .add(egui::Button::new("📋").min_size(Vec2::new(36.0, btn_h)))
-                                        .on_hover_text(t.tip_copy_image)
-                                        .clicked()
+                                    && theme::icon_label_button(
+                                        ui,
+                                        Icon::Copy,
+                                        t.lbl_copy_short,
+                                        btn_h,
+                                        false,
+                                        false,
+                                    )
+                                    .on_hover_text(t.tip_copy_image)
+                                    .clicked()
                                 {
                                     if let Some(img) = self.current_display_image() {
                                         match copy_image_to_clipboard(&img) {
@@ -955,44 +1006,55 @@ impl ImageViewerApp {
                                     }
                                 }
 
-                                ui.menu_button(t.btn_open_with, |ui| {
-                                    ui.set_min_width(220.0);
-                                    if editors.is_empty() {
-                                        ui.label(t.no_direct_editors);
-                                    } else {
-                                        for app in &editors {
-                                            if ui.button(format!("↗ {}", app.name)).clicked() {
-                                                if let Err(e) = launch_with_app(app, &item_path) {
-                                                    self.set_toast(e, true);
+                                ui.menu_button(
+                                    egui::RichText::new(format!("{} ▾", t.lbl_open_with_short))
+                                        .size(13.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                    |ui| {
+                                        ui.set_min_width(220.0);
+                                        if editors.is_empty() {
+                                            ui.label(t.no_direct_editors);
+                                        } else {
+                                            for app in &editors {
+                                                if ui.button(format!("↗ {}", app.name)).clicked() {
+                                                    if let Err(e) = launch_with_app(app, &item_path) {
+                                                        self.set_toast(e, true);
+                                                    }
+                                                    ui.close_menu();
                                                 }
-                                                ui.close_menu();
                                             }
                                         }
-                                    }
-                                    ui.separator();
-                                    if ui.button(t.choose_other_app_win).clicked() {
-                                        if let Err(e) = open_with_system_dialog(&item_path) {
-                                            self.set_toast(e, true);
+                                        ui.separator();
+                                        if ui.button(t.choose_other_app_win).clicked() {
+                                            if let Err(e) = open_with_system_dialog(&item_path) {
+                                                self.set_toast(e, true);
+                                            }
+                                            ui.close_menu();
                                         }
-                                        ui.close_menu();
-                                    }
-                                    if ui.button(t.btn_show_in_explorer).clicked() {
-                                        if let Err(e) = reveal_in_explorer(&item_path) {
-                                            self.set_toast(e, true);
+                                        if ui.button(t.btn_show_in_explorer).clicked() {
+                                            if let Err(e) = reveal_in_explorer(&item_path) {
+                                                self.set_toast(e, true);
+                                            }
+                                            ui.close_menu();
                                         }
-                                        ui.close_menu();
-                                    }
-                                });
+                                    },
+                                );
                             }
                         });
                     } else {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             self.render_language_menu(ui);
 
-                            if ui
-                                .add(egui::Button::new(t.btn_associate_install).min_size(Vec2::new(0.0, btn_h)))
-                                .on_hover_text(t.tip_associate)
-                                .clicked()
+                            if theme::icon_label_button(
+                                ui,
+                                Icon::Settings,
+                                t.btn_associate,
+                                btn_h,
+                                false,
+                                true,
+                            )
+                            .on_hover_text(t.tip_associate)
+                            .clicked()
                             {
                                 self.open_associations_modal(false);
                             }
@@ -1000,6 +1062,158 @@ impl ImageViewerApp {
                     }
                 });
             });
+    }
+
+    fn render_filmstrip_bar(&mut self, ctx: &egui::Context) {
+        if self.view_mode != ViewMode::Single || !self.show_filmstrip || self.items.len() <= 1 {
+            return;
+        }
+
+        let thumb_w = 96.0_f32;
+        let thumb_h = 62.0_f32;
+        let gap = 8.0_f32;
+        let total_items = self.items.len();
+        let cur_idx = self.current_index.unwrap_or(0);
+
+        // Request thumbnails around the active item so scrolling is smooth and fast
+        let win_start = cur_idx.saturating_sub(14);
+        let win_end = (cur_idx + 15).min(total_items);
+        let preload_paths: Vec<PathBuf> = self.items[win_start..win_end]
+            .iter()
+            .map(|i| i.path.clone())
+            .collect();
+        self.cache.request_thumbnails(&preload_paths, true);
+
+        let mut clicked_idx: Option<usize> = None;
+
+        egui::TopBottomPanel::bottom("filmstrip_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_FILMSTRIP)
+                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                let mut scroll = egui::ScrollArea::horizontal()
+                    .id_salt("studio_filmstrip_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                    .auto_shrink([false, true]);
+
+                if self.filmstrip_scroll_to_selected {
+                    self.filmstrip_scroll_to_selected = false;
+                    let step = thumb_w + gap;
+                    let target_x =
+                        (cur_idx as f32 * step - ui.available_width() * 0.5 + thumb_w * 0.5).max(0.0);
+                    scroll = scroll.horizontal_scroll_offset(target_x);
+                }
+
+                scroll.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(gap, 0.0);
+                    ui.horizontal(|ui| {
+                        let visible_clip = ui.clip_rect();
+                        let mut visible_req = Vec::new();
+
+                        for idx in 0..total_items {
+                            let item = &self.items[idx];
+                            let is_active = Some(idx) == self.current_index;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(thumb_w, thumb_h), Sense::click());
+
+                            if rect.max.x < visible_clip.min.x - 160.0
+                                || rect.min.x > visible_clip.max.x + 160.0
+                            {
+                                continue;
+                            }
+
+                            visible_req.push(item.path.clone());
+
+                            let hovered = resp.hovered();
+                            let painter = ui.painter_at(rect);
+
+                            // Card background
+                            painter.rect_filled(rect, Rounding::same(6.0), theme::BG_CARD);
+
+                            let inner = rect.shrink(2.0);
+                            match self.cache.thumbnail_status(&item.path) {
+                                ThumbStatus::Ready(tex) => {
+                                    let ts = tex.size();
+                                    let tw = ts[0].max(1) as f32;
+                                    let th = ts[1].max(1) as f32;
+                                    // Cover-fit thumbnail inside filmstrip frame
+                                    let scale = (inner.width() / tw).max(inner.height() / th);
+                                    let uv_w = (inner.width() / (tw * scale)).clamp(0.0, 1.0);
+                                    let uv_h = (inner.height() / (th * scale)).clamp(0.0, 1.0);
+                                    let uv = Rect::from_min_max(
+                                        Pos2::new((1.0 - uv_w) * 0.5, (1.0 - uv_h) * 0.5),
+                                        Pos2::new(1.0 - (1.0 - uv_w) * 0.5, 1.0 - (1.0 - uv_h) * 0.5),
+                                    );
+                                    let tint = if is_active || hovered {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(205, 205, 212)
+                                    };
+                                    painter.image(tex.id(), inner, uv, tint);
+                                }
+                                ThumbStatus::Failed => {
+                                    painter.text(
+                                        inner.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "×",
+                                        egui::FontId::proportional(16.0),
+                                        theme::TEXT_MUTED,
+                                    );
+                                }
+                                ThumbStatus::Loading => {
+                                    painter.rect_filled(inner, Rounding::same(4.0), theme::BG_CONTROL);
+                                }
+                            }
+
+                            // Video / GIF mini badge
+                            if let Some(badge) = item.kind.badge() {
+                                let b_rect = Rect::from_min_size(
+                                    Pos2::new(inner.max.x - 32.0, inner.min.y + 3.0),
+                                    Vec2::new(29.0, 13.0),
+                                );
+                                painter.rect_filled(
+                                    b_rect,
+                                    Rounding::same(3.0),
+                                    Color32::from_rgba_unmultiplied(18, 18, 22, 210),
+                                );
+                                painter.text(
+                                    b_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    badge,
+                                    egui::FontId::proportional(8.5),
+                                    theme::TEXT_PRIMARY,
+                                );
+                            }
+
+                            // Crisp warm amber active border (Studio Pro signature)
+                            let border = if is_active {
+                                Stroke::new(2.0_f32, theme::ACCENT_AMBER)
+                            } else if hovered {
+                                Stroke::new(1.5_f32, theme::BORDER_STRONG)
+                            } else {
+                                Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+                            };
+                            painter.rect_stroke(rect, Rounding::same(6.0), border);
+
+                            if resp.clicked() {
+                                clicked_idx = Some(idx);
+                            }
+                            resp.on_hover_text(&item.file_name);
+                        }
+
+                        if !visible_req.is_empty() {
+                            self.cache.request_thumbnails(&visible_req, false);
+                        }
+                    });
+                });
+            });
+
+        if let Some(idx) = clicked_idx {
+            self.request_select_index(idx);
+        }
     }
 
     fn render_bottom_bar(&mut self, ctx: &egui::Context) {
@@ -1037,52 +1251,65 @@ impl ImageViewerApp {
         egui::TopBottomPanel::bottom("status_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(24, 26, 32))
-                    .inner_margin(egui::Margin::symmetric(14.0, 6.0))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56))),
+                    .fill(theme::BG_STATUS)
+                    .inner_margin(egui::Margin::symmetric(14.0, 7.0))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("{} / {}", idx + 1, total))
+                            .monospace()
+                            .size(12.0)
                             .strong()
-                            .color(Color32::from_rgb(147, 197, 253)),
+                            .color(theme::TEXT_PRIMARY),
                     );
-                    ui.separator();
                     if !format_text.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&format_text)
-                                .small()
-                                .color(Color32::from_rgb(165, 175, 195)),
-                        );
-                        ui.separator();
+                        theme::pill_badge(ui, &format_text, false);
                     }
-                    ui.label(&dims_text);
-                    ui.separator();
-                    ui.label(format_file_size(item.file_size));
-                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(&dims_text)
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        egui::RichText::new("·")
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.label(
+                        egui::RichText::new(format_file_size(item.file_size))
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    ui.label(
+                        egui::RichText::new("·")
+                            .color(theme::TEXT_MUTED),
+                    );
                     ui.label(
                         egui::RichText::new(truncate_middle(&item.file_name, 42))
-                            .color(Color32::from_rgb(230, 235, 244)),
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
                     );
 
-                    // Bottom-right modern zoom bar (matching Windows Photos style)
+                    // Bottom-right Studio Pro zoom & view controls
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let fs_btn = egui::Button::new("⛶")
-                            .min_size(Vec2::new(28.0, 26.0))
-                            .fill(if self.is_fullscreen {
-                                Color32::from_rgb(37, 99, 235)
-                            } else {
-                                Color32::from_rgb(38, 42, 52)
-                            });
-                        if ui.add(fs_btn).on_hover_text(t.tip_fullscreen).clicked() {
+                        let fs_icon = if self.is_fullscreen {
+                            Icon::FullscreenExit
+                        } else {
+                            Icon::Fullscreen
+                        };
+                        if theme::icon_button(ui, fs_icon, Vec2::new(26.0, 24.0), self.is_fullscreen, false)
+                            .on_hover_text(t.tip_fullscreen)
+                            .clicked()
+                        {
                             self.is_fullscreen = !self.is_fullscreen;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
                         }
 
-                        if ui
-                            .add(egui::Button::new("➕").min_size(Vec2::new(28.0, 26.0)))
+                        if theme::icon_button(ui, Icon::ZoomIn, Vec2::new(24.0, 24.0), false, false)
                             .on_hover_text(t.tip_zoom_in)
                             .clicked()
                         {
@@ -1094,19 +1321,12 @@ impl ImageViewerApp {
                         } else {
                             self.zoom.clamp(0.10, 5.0)
                         };
-                        ui.spacing_mut().slider_width = 110.0;
-                        let slider_resp = ui.add(
-                            egui::Slider::new(&mut slider_zoom, 0.10..=5.0)
-                                .logarithmic(true)
-                                .show_value(false),
-                        );
-                        if slider_resp.changed() {
+                        if theme::amber_zoom_slider(ui, &mut slider_zoom, 0.10, 5.0, 112.0).changed() {
                             self.fit_mode = false;
                             self.zoom = slider_zoom;
                         }
 
-                        if ui
-                            .add(egui::Button::new("➖").min_size(Vec2::new(28.0, 26.0)))
+                        if theme::icon_button(ui, Icon::ZoomOut, Vec2::new(24.0, 24.0), false, false)
                             .on_hover_text(t.tip_zoom_out)
                             .clicked()
                         {
@@ -1114,12 +1334,21 @@ impl ImageViewerApp {
                         }
 
                         let zoom_label = if self.fit_mode {
-                            format!("{} ({:.0}%)", t.zoom_fit_prefix, self.last_fit_scale * 100.0)
+                            format!("{} {:.0}%", t.zoom_fit_prefix, self.last_fit_scale * 100.0)
                         } else {
                             format!("{:.0}%", self.zoom * 100.0)
                         };
                         if ui
-                            .add(egui::Button::new(&zoom_label).min_size(Vec2::new(0.0, 26.0)))
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(&zoom_label)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .min_size(Vec2::new(0.0, 24.0))
+                                .fill(theme::BG_CONTROL),
+                            )
                             .on_hover_text(t.tip_zoom_toggle)
                             .clicked()
                         {
@@ -1132,19 +1361,35 @@ impl ImageViewerApp {
                             self.pan = Vec2::ZERO;
                         }
 
-                        let checker_btn = egui::Button::new("🏁")
-                            .min_size(Vec2::new(28.0, 26.0))
-                            .fill(if self.show_checkerboard {
-                                Color32::from_rgb(37, 99, 235)
-                            } else {
-                                Color32::from_rgb(38, 42, 52)
-                            });
-                        if ui
-                            .add(checker_btn)
-                            .on_hover_text(t.tip_checkerboard)
-                            .clicked()
+                        if theme::icon_button(
+                            ui,
+                            Icon::Checkerboard,
+                            Vec2::new(26.0, 24.0),
+                            self.show_checkerboard,
+                            false,
+                        )
+                        .on_hover_text(t.tip_checkerboard)
+                        .clicked()
                         {
                             self.show_checkerboard = !self.show_checkerboard;
+                        }
+
+                        // Filmstrip toggle button (only shown when folder has >1 item)
+                        if self.items.len() > 1
+                            && theme::icon_button(
+                                ui,
+                                Icon::Filmstrip,
+                                Vec2::new(26.0, 24.0),
+                                self.show_filmstrip,
+                                false,
+                            )
+                            .on_hover_text(t.tip_filmstrip)
+                            .clicked()
+                        {
+                            self.show_filmstrip = !self.show_filmstrip;
+                            if self.show_filmstrip {
+                                self.filmstrip_scroll_to_selected = true;
+                            }
                         }
                     });
                 });
@@ -1167,267 +1412,470 @@ impl ImageViewerApp {
             .get_full_mut(&item.path)
             .map(|e| e.media.clone());
 
+        // Compute or reuse cached RGB histogram for current image
+        let hist_rev = self.editor.undo_stack.len();
+        let hist_dirty = self.editor.is_dirty;
+        let histogram: Option<RgbHistogram> = if !item.kind.is_video() {
+            let needs_recompute = match &self.histogram_cache {
+                Some((p, rev, dirty, _)) => p != &item.path || *rev != hist_rev || *dirty != hist_dirty,
+                None => true,
+            };
+            if needs_recompute {
+                if let Some(img) = self.current_display_image() {
+                    let h = RgbHistogram::from_image(&img);
+                    self.histogram_cache = Some((item.path.clone(), hist_rev, hist_dirty, h));
+                }
+            }
+            self.histogram_cache.as_ref().map(|(_, _, _, h)| h.clone())
+        } else {
+            None
+        };
+
         egui::SidePanel::right("info_panel")
             .resizable(true)
-            .default_width(340.0)
+            .default_width(325.0)
             .min_width(280.0)
-            .max_width(480.0)
+            .max_width(460.0)
             .frame(
                 egui::Frame::none()
-                    .fill(Color32::from_rgb(26, 28, 35))
-                    .inner_margin(egui::Margin::same(14.0))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 49, 58))),
+                    .fill(theme::BG_PANEL)
+                    .inner_margin(egui::Margin::same(12.0))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
+                // Header: INSPECTOR + inline filter + close button
                 ui.horizontal(|ui| {
-                    ui.heading(t.info_heading);
+                    ui.label(
+                        egui::RichText::new(t.info_heading.to_uppercase())
+                            .size(12.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(egui::Button::new("✖").min_size(Vec2::new(28.0, 28.0)))
+                        if theme::icon_button(ui, Icon::Close, Vec2::new(24.0, 24.0), false, false)
                             .clicked()
                         {
                             self.show_info_panel = false;
                         }
+                        if !self.metadata_search.is_empty()
+                            && theme::icon_button(ui, Icon::Undo, Vec2::new(22.0, 22.0), false, false)
+                                .clicked()
+                        {
+                            self.metadata_search.clear();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.metadata_search)
+                                .hint_text(t.hint_search_meta)
+                                .desired_width((ui.available_width() - 8.0).clamp(80.0, 150.0)),
+                        );
                     });
                 });
-                ui.add_space(6.0);
-
-                // Quick action tiles row (matching modern Windows Photos style)
-                ui.columns(4, |cols| {
-                    let tile_size = Vec2::new(cols[0].available_width(), 48.0);
-                    let is_video = item.kind.is_video();
-                    if cols[0]
-                        .add_enabled(
-                            !is_video,
-                            egui::Button::new(t.tile_resize).min_size(tile_size),
-                        )
-                        .on_hover_text(t.tile_resize_tip)
-                        .clicked()
-                    {
-                        if let Some(img) = self.current_display_image() {
-                            let (w, h) = img.dimensions();
-                            self.editor.resize.open_with_dims(w, h);
-                        }
-                    }
-
-                    if cols[1]
-                        .add(egui::Button::new(t.tile_path).min_size(tile_size))
-                        .on_hover_text(t.tile_path_tip)
-                        .clicked()
-                    {
-                        match copy_text_to_clipboard(&item.path.display().to_string()) {
-                            Ok(()) => self.set_toast(t.toast_path_copied, false),
-                            Err(e) => self.set_toast(e, true),
-                        }
-                    }
-
-                    if cols[2]
-                        .add(egui::Button::new(t.tile_metadata).min_size(tile_size))
-                        .on_hover_text(t.tile_metadata_tip)
-                        .clicked()
-                    {
-                        let report = build_metadata_report(&item, media_info.as_ref(), lang);
-                        match copy_text_to_clipboard(&report) {
-                            Ok(()) => self.set_toast(t.toast_metadata_copied, false),
-                            Err(e) => self.set_toast(e, true),
-                        }
-                    }
-
-                    if cols[3]
-                        .add(egui::Button::new(t.tile_folder).min_size(tile_size))
-                        .on_hover_text(t.tile_folder_tip)
-                        .clicked()
-                    {
-                        if let Err(e) = reveal_in_explorer(&item.path) {
-                            self.set_toast(e, true);
-                        }
-                    }
-                });
-
                 ui.add_space(8.0);
-                ui.separator();
 
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-                        // File name
-                        info_section_title(ui, t.sec_file_name);
-                        ui.label(egui::RichText::new(&item.file_name).strong().color(Color32::WHITE));
-                        ui.add_space(6.0);
+                        // 1. Live RGB Histogram
+                        if let Some(hist) = &histogram {
+                            hist.paint(ui, 78.0);
+                        }
 
-                        // Date and time
-                        info_section_title(ui, t.sec_date_time);
+                        // 2. Exposure pill badges card (when EXIF camera exposure exists)
                         if let Some(m) = &media_info {
-                            if let Some(taken) = &m.exif.date_taken {
-                                ui.label(format!("{}: {taken}", t.lbl_taken_exif));
+                            let mut pills = Vec::new();
+                            if let Some(v) = &m.exif.focal_length {
+                                pills.push(v.clone());
+                            }
+                            if let Some(v) = &m.exif.f_number {
+                                pills.push(v.clone());
+                            }
+                            if let Some(v) = &m.exif.exposure_time {
+                                pills.push(format_exposure_compact(v));
+                            }
+                            if let Some(v) = &m.exif.iso {
+                                pills.push(format!("ISO {v}"));
+                            }
+                            if let Some(v) = &m.exif.exposure_bias {
+                                pills.push(v.clone());
+                            }
+                            if !pills.is_empty() {
+                                theme::studio_card(ui, |ui| {
+                                    theme::card_header(ui, t.lbl_exposure);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                        for p in &pills {
+                                            theme::pill_badge(ui, p, false);
+                                        }
+                                    });
+                                });
                             }
                         }
-                        if let Some(mod_str) = format_system_time(item.modified) {
-                            ui.label(
-                                egui::RichText::new(format!("{}: {mod_str}", t.lbl_modified))
-                                    .color(Color32::from_rgb(195, 202, 214)),
-                            );
-                        }
-                        if let Some(cre_str) = format_system_time(item.created) {
-                            ui.label(
-                                egui::RichText::new(format!("{}: {cre_str}", t.lbl_created))
-                                    .small()
-                                    .color(Color32::GRAY),
-                            );
-                        }
-                        ui.add_space(6.0);
 
-                        // Size & Resolution summary
-                        info_section_title(ui, t.sec_size_image);
-                        if let Some(m) = &media_info {
-                            ui.label(format!(
-                                "{} × {} px   •   {:.1} MP   ({})",
-                                m.original_dimensions.0,
-                                m.original_dimensions.1,
-                                m.megapixels,
-                                m.aspect_ratio_label
-                            ));
-                            let mut sub_parts = vec![
-                                format_file_size(item.file_size),
-                                lang.translate_format_label(&m.format_label),
-                                lang.translate_color_depth(&m.color_depth_label),
+                        // 3. File card (clean two-column Studio Pro key-value rows)
+                        theme::studio_card(ui, |ui| {
+                            theme::card_header(ui, t.lbl_file);
+                            let mut rows: Vec<(String, String)> = vec![
+                                (t.meta_name.to_string(), truncate_middle(&item.file_name, 26)),
                             ];
-                            if let Some(dpi) = &m.exif.dpi_x {
-                                sub_parts.push(dpi.clone());
+                            if let Some(m) = &media_info {
+                                rows.push((
+                                    t.meta_dimensions.to_string(),
+                                    format!(
+                                        "{} × {} px ({:.1} MP)",
+                                        m.original_dimensions.0,
+                                        m.original_dimensions.1,
+                                        m.megapixels
+                                    ),
+                                ));
+                                rows.push((
+                                    t.meta_detected_format.to_string(),
+                                    lang.translate_format_label(&m.format_label),
+                                ));
+                                if let Some(dur) = m.video_duration_secs {
+                                    rows.push((t.lbl_duration.to_string(), format_duration(dur)));
+                                }
                             }
-                            if let Some(dur) = m.video_duration_secs {
-                                sub_parts.push(format!("{} {}", t.lbl_duration, format_duration(dur)));
+                            rows.push((t.meta_disk_size.to_string(), format_file_size(item.file_size)));
+                            if let Some(taken) = media_info.as_ref().and_then(|m| m.exif.date_taken.clone()) {
+                                rows.push((t.lbl_taken_exif.to_string(), taken));
+                            } else if let Some(mod_str) = format_system_time(item.modified) {
+                                rows.push((t.lbl_modified.to_string(), mod_str));
                             }
-                            ui.label(
-                                egui::RichText::new(sub_parts.join("  •  "))
-                                    .small()
-                                    .color(Color32::from_rgb(175, 185, 202)),
-                            );
-                        } else {
-                            ui.label(format_file_size(item.file_size));
-                        }
-                        ui.add_space(6.0);
 
-                        // Device / Camera summary
+                            for (k, v) in rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(k)
+                                            .size(12.0)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            egui::RichText::new(v)
+                                                .size(12.0)
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                    });
+                                });
+                            }
+                        });
+
+                        // 4. Camera card (if camera/lens info present)
                         if let Some(m) = &media_info {
                             let has_cam = m.exif.camera_make.is_some()
                                 || m.exif.camera_model.is_some()
-                                || m.exif.exposure_time.is_some()
-                                || m.exif.f_number.is_some()
-                                || m.exif.iso.is_some();
+                                || m.exif.lens_model.is_some();
                             if has_cam {
-                                info_section_title(ui, t.sec_device_capture);
-                                let dev = match (&m.exif.camera_make, &m.exif.camera_model) {
-                                    (Some(mk), Some(md)) => {
-                                        if md.to_ascii_lowercase().starts_with(&mk.to_ascii_lowercase()) {
-                                            md.clone()
-                                        } else {
-                                            format!("{mk} {md}")
+                                theme::studio_card(ui, |ui| {
+                                    theme::card_header(ui, t.lbl_camera);
+                                    let dev = match (&m.exif.camera_make, &m.exif.camera_model) {
+                                        (Some(mk), Some(md)) => {
+                                            if md.to_ascii_lowercase().starts_with(&mk.to_ascii_lowercase()) {
+                                                md.clone()
+                                            } else {
+                                                format!("{mk} {md}")
+                                            }
                                         }
+                                        (None, Some(md)) => md.clone(),
+                                        (Some(mk), None) => mk.clone(),
+                                        (None, None) => String::new(),
+                                    };
+                                    if !dev.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(t.lbl_camera).size(12.0).color(theme::TEXT_MUTED));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(egui::RichText::new(&dev).size(12.0).strong().color(theme::TEXT_PRIMARY));
+                                            });
+                                        });
                                     }
-                                    (None, Some(md)) => md.clone(),
-                                    (Some(mk), None) => mk.clone(),
-                                    (None, None) => t.lbl_camera.to_string(),
-                                };
-                                ui.label(egui::RichText::new(dev).strong().color(Color32::WHITE));
-
-                                let mut shot_line = Vec::new();
-                                if let Some(v) = &m.exif.focal_length {
-                                    shot_line.push(v.clone());
-                                }
-                                if let Some(v) = &m.exif.f_number {
-                                    shot_line.push(v.clone());
-                                }
-                                if let Some(v) = &m.exif.exposure_time {
-                                    shot_line.push(v.clone());
-                                }
-                                if let Some(v) = &m.exif.iso {
-                                    shot_line.push(format!("ISO {v}"));
-                                }
-                                if let Some(v) = &m.exif.exposure_bias {
-                                    shot_line.push(v.clone());
-                                }
-                                if !shot_line.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(shot_line.join("   •   "))
-                                            .small()
-                                            .color(Color32::from_rgb(180, 200, 230)),
-                                    );
-                                }
-                                if let Some(lens) = &m.exif.lens_model {
-                                    ui.label(
-                                        egui::RichText::new(format!("{}: {lens}", t.lbl_lens))
-                                            .small()
-                                            .color(Color32::GRAY),
-                                    );
-                                }
-                                ui.add_space(6.0);
+                                    if let Some(lens) = &m.exif.lens_model {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(t.lbl_lens).size(12.0).color(theme::TEXT_MUTED));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(egui::RichText::new(truncate_middle(lens, 26)).size(12.0).color(theme::TEXT_SECONDARY));
+                                            });
+                                        });
+                                    }
+                                });
                             }
 
-                            // GPS Location card
+                            // 5. GPS Live Open Map Card (ALWAYS shown whenever EXIF has coordinates!)
                             if let Some((lat, lon)) = m.exif.gps_lat_lon {
-                                info_section_title(ui, t.sec_gps);
-                                egui::Frame::none()
-                                    .fill(Color32::from_rgb(33, 37, 47))
-                                    .rounding(Rounding::same(8.0))
-                                    .inner_margin(egui::Margin::same(10.0))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(54, 62, 80)))
-                                    .show(ui, |ui| {
-                                        ui.label(format!("Lat: {lat:.6}   Lon: {lon:.6}"));
-                                        if let Some(alt) = &m.exif.gps_altitude {
-                                            ui.label(
-                                                egui::RichText::new(format!("{}: {alt}", t.lbl_altitude))
-                                                    .small()
-                                                    .color(Color32::LIGHT_GRAY),
-                                            );
+                                theme::studio_card(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        theme::card_header(ui, t.sec_gps);
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            // Map style toggle (Dark / OSM)
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(self.gps_map.style.label())
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_SECONDARY),
+                                                    )
+                                                    .min_size(Vec2::new(36.0, 20.0))
+                                                    .fill(theme::BG_CONTROL),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.gps_map.style = self.gps_map.style.toggle();
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("+").size(11.0).color(theme::TEXT_PRIMARY),
+                                                    )
+                                                    .min_size(Vec2::new(20.0, 20.0))
+                                                    .fill(theme::BG_CONTROL),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.gps_map.zoom = (self.gps_map.zoom + 1).min(17);
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("−").size(11.0).color(theme::TEXT_PRIMARY),
+                                                    )
+                                                    .min_size(Vec2::new(20.0, 20.0))
+                                                    .fill(theme::BG_CONTROL),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.gps_map.zoom = self.gps_map.zoom.saturating_sub(1).max(3);
+                                            }
+                                        });
+                                    });
+
+                                    // Live map viewport (always rendered for GPS photos)
+                                    let map_w = ui.available_width();
+                                    let map_h = (map_w * 0.56).clamp(135.0, 195.0);
+                                    let (map_rect, map_resp) =
+                                        ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::click());
+
+                                    let mut should_retry = false;
+                                    {
+                                        let state = self.gps_map.get_or_request(lat, lon, ctx);
+                                        let painter = ui.painter_at(map_rect);
+                                        painter.rect_filled(map_rect, Rounding::same(6.0), theme::BG_STATUS);
+
+                                        match state {
+                                            MapState::Ready(tex) => {
+                                                painter.image(
+                                                    tex.id(),
+                                                    map_rect,
+                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                                // Draw glowing warm amber GPS pin at exact center
+                                                let center = map_rect.center();
+                                                painter.circle_filled(
+                                                    center,
+                                                    13.0,
+                                                    Color32::from_rgba_unmultiplied(245, 158, 11, 55),
+                                                );
+                                                painter.circle_filled(center, 5.5, theme::ACCENT_AMBER);
+                                                painter.circle_stroke(
+                                                    center,
+                                                    5.5,
+                                                    Stroke::new(1.8_f32, Color32::WHITE),
+                                                );
+                                                // Subtle OpenStreetMap attribution pill
+                                                let attr_rect = Rect::from_min_max(
+                                                    Pos2::new(map_rect.max.x - 108.0, map_rect.max.y - 16.0),
+                                                    Pos2::new(map_rect.max.x - 4.0, map_rect.max.y - 3.0),
+                                                );
+                                                painter.rect_filled(
+                                                    attr_rect,
+                                                    Rounding::same(3.0),
+                                                    Color32::from_rgba_unmultiplied(16, 16, 20, 190),
+                                                );
+                                                painter.text(
+                                                    attr_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "© OpenStreetMap",
+                                                    egui::FontId::proportional(9.5),
+                                                    theme::TEXT_SECONDARY,
+                                                );
+                                            }
+                                            MapState::Loading => {
+                                                painter.text(
+                                                    map_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    t.map_loading,
+                                                    egui::FontId::proportional(12.0),
+                                                    theme::TEXT_MUTED,
+                                                );
+                                            }
+                                            MapState::Failed(_err) => {
+                                                painter.text(
+                                                    map_rect.center() - Vec2::new(0.0, 8.0),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    t.map_retry,
+                                                    egui::FontId::proportional(12.0),
+                                                    theme::ACCENT_AMBER_TEXT,
+                                                );
+                                                if map_resp.clicked() {
+                                                    should_retry = true;
+                                                }
+                                            }
                                         }
-                                        ui.add_space(4.0);
-                                        if ui.button(t.btn_google_maps).clicked() {
+
+                                        painter.rect_stroke(
+                                            map_rect,
+                                            Rounding::same(6.0),
+                                            Stroke::new(
+                                                1.0_f32,
+                                                if map_resp.hovered() {
+                                                    theme::ACCENT_AMBER_STROKE
+                                                } else {
+                                                    theme::BORDER_SUBTLE
+                                                },
+                                            ),
+                                        );
+                                    }
+
+                                    if should_retry {
+                                        self.gps_map.retry(lat, lon);
+                                    } else if map_resp.clicked() {
+                                        let z = self.gps_map.zoom;
+                                        let url = format!(
+                                            "https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map={z}/{lat:.6}/{lon:.6}"
+                                        );
+                                        if let Err(e) = open_url(&url) {
+                                            self.set_toast(e, true);
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    let lat_dir = if lat >= 0.0 { "N" } else { "S" };
+                                    let lon_dir = if lon >= 0.0 { "E" } else { "W" };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{:.4}° {lat_dir}, {:.4}° {lon_dir}",
+                                                lat.abs(),
+                                                lon.abs()
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::ACCENT_AMBER_TEXT),
+                                        );
+                                        if let Some(alt) = &m.exif.gps_altitude {
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(alt)
+                                                        .size(11.0)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                            });
+                                        }
+                                    });
+
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(t.btn_open_osm)
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .fill(theme::BG_CONTROL),
+                                            )
+                                            .clicked()
+                                        {
+                                            let z = self.gps_map.zoom;
+                                            let url = format!(
+                                                "https://www.openstreetmap.org/?mlat={lat:.6}&mlon={lon:.6}#map={z}/{lat:.6}/{lon:.6}"
+                                            );
+                                            if let Err(e) = open_url(&url) {
+                                                self.set_toast(e, true);
+                                            }
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Google Maps")
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_SECONDARY),
+                                                )
+                                                .fill(theme::BG_CONTROL),
+                                            )
+                                            .clicked()
+                                        {
                                             let url = format!("https://www.google.com/maps?q={lat:.6},{lon:.6}");
                                             if let Err(e) = open_url(&url) {
                                                 self.set_toast(e, true);
                                             }
                                         }
                                     });
-                                ui.add_space(6.0);
+                                });
                             }
                         }
 
-                        // Source & Folder Path
-                        info_section_title(ui, t.sec_source_folder);
-                        if ui
-                            .link(item.path.display().to_string())
-                            .on_hover_text(t.tip_show_win_explorer)
-                            .clicked()
-                        {
-                            if let Err(e) = reveal_in_explorer(&item.path) {
-                                self.set_toast(e, true);
+                        // 6. Quick Actions row
+                        ui.columns(4, |cols| {
+                            let tile_size = Vec2::new(cols[0].available_width(), 42.0);
+                            let is_video = item.kind.is_video();
+                            if cols[0]
+                                .add_enabled(
+                                    !is_video,
+                                    egui::Button::new(egui::RichText::new(t.tile_resize).size(11.0))
+                                        .min_size(tile_size),
+                                )
+                                .on_hover_text(t.tile_resize_tip)
+                                .clicked()
+                            {
+                                if let Some(img) = self.current_display_image() {
+                                    let (w, h) = img.dimensions();
+                                    self.editor.resize.open_with_dims(w, h);
+                                }
                             }
-                        }
-
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-
-                        // Full Additional Metadata section with search
-                        ui.label(
-                            egui::RichText::new(t.lbl_additional_meta)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.metadata_search)
-                                    .hint_text(t.hint_search_meta)
-                                    .desired_width(ui.available_width() - 32.0),
-                            );
-                            if !self.metadata_search.is_empty() && ui.button("✖").clicked() {
-                                self.metadata_search.clear();
+                            if cols[1]
+                                .add(
+                                    egui::Button::new(egui::RichText::new(t.tile_path).size(11.0))
+                                        .min_size(tile_size),
+                                )
+                                .on_hover_text(t.tile_path_tip)
+                                .clicked()
+                            {
+                                match copy_text_to_clipboard(&item.path.display().to_string()) {
+                                    Ok(()) => self.set_toast(t.toast_path_copied, false),
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                            }
+                            if cols[2]
+                                .add(
+                                    egui::Button::new(egui::RichText::new(t.tile_metadata).size(11.0))
+                                        .min_size(tile_size),
+                                )
+                                .on_hover_text(t.tile_metadata_tip)
+                                .clicked()
+                            {
+                                let report = build_metadata_report(&item, media_info.as_ref(), lang);
+                                match copy_text_to_clipboard(&report) {
+                                    Ok(()) => self.set_toast(t.toast_metadata_copied, false),
+                                    Err(e) => self.set_toast(e, true),
+                                }
+                            }
+                            if cols[3]
+                                .add(
+                                    egui::Button::new(egui::RichText::new(t.tile_folder).size(11.0))
+                                        .min_size(tile_size),
+                                )
+                                .on_hover_text(t.tile_folder_tip)
+                                .clicked()
+                            {
+                                if let Err(e) = reveal_in_explorer(&item.path) {
+                                    self.set_toast(e, true);
+                                }
                             }
                         });
 
+                        // 7. Full Searchable EXIF & File Metadata
                         let query = self.metadata_search.trim().to_ascii_lowercase();
                         let mut all_sections = build_file_metadata_section(&item, media_info.as_ref(), lang);
                         if let Some(m) = &media_info {
@@ -1457,42 +1905,38 @@ impl ImageViewerApp {
                                 continue;
                             }
                             any_shown = true;
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(&cat)
-                                    .strong()
-                                    .color(Color32::from_rgb(125, 178, 255)),
-                            );
-                            egui::Grid::new(format!("meta_grid_{cat}"))
-                                .num_columns(2)
-                                .spacing([12.0, 4.0])
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    for (k, v) in filtered_rows {
-                                        ui.label(
-                                            egui::RichText::new(k)
-                                                .small()
-                                                .color(Color32::from_rgb(168, 178, 195)),
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(v)
-                                                    .small()
-                                                    .color(Color32::from_rgb(235, 240, 248)),
-                                            )
-                                            .wrap(),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
+                            theme::studio_card(ui, |ui| {
+                                theme::card_header(ui, &cat);
+                                egui::Grid::new(format!("meta_grid_{cat}"))
+                                    .num_columns(2)
+                                    .spacing([10.0, 4.0])
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for (k, v) in filtered_rows {
+                                            ui.label(
+                                                egui::RichText::new(k)
+                                                    .size(11.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(v)
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
                         }
 
                         if !any_shown {
-                            ui.add_space(6.0);
                             ui.label(
                                 egui::RichText::new(t.no_matching_props)
                                     .small()
-                                    .color(Color32::GRAY),
+                                    .color(theme::TEXT_MUTED),
                             );
                         }
                     });
@@ -1535,7 +1979,7 @@ impl ImageViewerApp {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(16, 17, 21)))
+            .frame(egui::Frame::none().fill(theme::BG_CANVAS))
             .show(ctx, |ui| {
                 let canvas_rect = ui.available_rect_before_wrap();
                 let response = ui.allocate_rect(canvas_rect, Sense::click_and_drag());
@@ -1756,18 +2200,18 @@ impl ImageViewerApp {
                         .unwrap_or(false);
 
                     let left_rect = Rect::from_center_size(
-                        Pos2::new(canvas_rect.min.x + 28.0, canvas_rect.center().y),
-                        Vec2::new(40.0, 64.0),
+                        Pos2::new(canvas_rect.min.x + 30.0, canvas_rect.center().y),
+                        Vec2::splat(38.0),
                     );
                     let right_rect = Rect::from_center_size(
-                        Pos2::new(canvas_rect.max.x - 28.0, canvas_rect.center().y),
-                        Vec2::new(40.0, 64.0),
+                        Pos2::new(canvas_rect.max.x - 30.0, canvas_rect.center().y),
+                        Vec2::splat(38.0),
                     );
 
-                    if self.draw_nav_arrow(ui, left_rect, "◀", near_left) {
+                    if self.draw_nav_arrow(ui, left_rect, Icon::ChevronLeft, near_left) {
                         self.navigate_by(-1);
                     }
-                    if self.draw_nav_arrow(ui, right_rect, "▶", near_right) {
+                    if self.draw_nav_arrow(ui, right_rect, Icon::ChevronRight, near_right) {
                         self.navigate_by(1);
                     }
                 }
@@ -1787,29 +2231,44 @@ impl ImageViewerApp {
             });
     }
 
-    fn draw_nav_arrow(&self, ui: &mut egui::Ui, rect: Rect, icon: &str, highlight: bool) -> bool {
+    fn draw_nav_arrow(&self, ui: &mut egui::Ui, rect: Rect, icon: Icon, highlight: bool) -> bool {
         let resp = ui.allocate_rect(rect, Sense::click());
         let hovered = resp.hovered();
         let alpha = if hovered {
-            210
+            230
         } else if highlight {
-            150
+            175
         } else {
-            45
+            70
         };
-        let bg = Color32::from_rgba_unmultiplied(30, 34, 42, alpha);
-        let fg = Color32::from_rgba_unmultiplied(240, 244, 250, if hovered { 255 } else if highlight { 220 } else { 110 });
-        ui.painter()
-            .rect_filled(rect, Rounding::same(10.0), bg);
-        if hovered {
-            ui.painter()
-                .rect_stroke(rect, Rounding::same(10.0), Stroke::new(1.0_f32, Color32::from_rgb(100, 140, 220)));
-        }
-        ui.painter().text(
+        let bg = Color32::from_rgba_unmultiplied(28, 28, 34, alpha);
+        let fg = if hovered {
+            theme::ACCENT_AMBER_TEXT
+        } else if highlight {
+            theme::TEXT_PRIMARY
+        } else {
+            Color32::from_rgba_unmultiplied(180, 184, 196, 130)
+        };
+        let r = rect.width().min(rect.height()) * 0.5;
+        ui.painter().circle_filled(rect.center(), r, bg);
+        ui.painter().circle_stroke(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            r,
+            Stroke::new(
+                1.0_f32,
+                if hovered {
+                    theme::ACCENT_AMBER
+                } else if highlight {
+                    theme::BORDER_STRONG
+                } else {
+                    Color32::from_rgba_unmultiplied(60, 60, 72, 90)
+                },
+            ),
+        );
+        theme::paint_icon(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::splat(16.0)),
             icon,
-            egui::FontId::proportional(20.0),
             fg,
         );
         resp.clicked()
@@ -2174,7 +2633,11 @@ impl ImageViewerApp {
         let lang = self.lang;
         let t = lang.tr();
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(18, 20, 25)))
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(16.0, 12.0)),
+            )
             .show(ctx, |ui| {
                 // Gallery controls bar
                 ui.horizontal(|ui| {
@@ -2327,18 +2790,18 @@ impl ImageViewerApp {
 
                                 let hovered = resp.hovered();
                                 let bg = if is_selected {
-                                    Color32::from_rgb(38, 56, 86)
+                                    theme::ACCENT_AMBER_FILL
                                 } else if hovered {
-                                    Color32::from_rgb(35, 39, 48)
+                                    theme::BG_CONTROL
                                 } else {
-                                    Color32::from_rgb(26, 29, 36)
+                                    theme::BG_CARD
                                 };
                                 let border = if is_selected {
-                                    Stroke::new(2.0_f32, Color32::from_rgb(86, 156, 255))
+                                    Stroke::new(2.0_f32, theme::ACCENT_AMBER)
                                 } else if hovered {
-                                    Stroke::new(1.5_f32, Color32::from_rgb(95, 110, 140))
+                                    Stroke::new(1.5_f32, theme::BORDER_STRONG)
                                 } else {
-                                    Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56))
+                                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
                                 };
 
                                 let painter = ui.painter_at(tile_rect);
@@ -2449,7 +2912,7 @@ impl ImageViewerApp {
     fn render_welcome_screen(&mut self, ctx: &egui::Context) {
         let t = self.lang.tr();
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(18, 20, 25)))
+            .frame(egui::Frame::none().fill(theme::BG_CANVAS))
             .show(ctx, |ui| {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
@@ -2457,21 +2920,26 @@ impl ImageViewerApp {
                         ui.heading(
                             egui::RichText::new(t.welcome_title)
                                 .size(26.0)
-                                .color(Color32::WHITE),
+                                .color(theme::TEXT_PRIMARY),
                         );
                         ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(t.welcome_subtitle)
-                                .size(15.0)
-                                .color(Color32::LIGHT_GRAY),
+                                .size(14.5)
+                                .color(theme::TEXT_SECONDARY),
                         );
-                        ui.add_space(22.0);
+                        ui.add_space(24.0);
                         ui.horizontal(|ui| {
                             ui.add_space((ui.available_width() - 500.0).max(0.0) * 0.5);
                             if ui
                                 .add_sized(
                                     [160.0, 38.0],
-                                    egui::Button::new(t.welcome_open_file),
+                                    egui::Button::new(
+                                        egui::RichText::new(t.welcome_open_file)
+                                            .color(Color32::from_rgb(18, 16, 12))
+                                            .strong(),
+                                    )
+                                    .fill(theme::ACCENT_AMBER),
                                 )
                                 .clicked()
                             {
@@ -3067,6 +3535,7 @@ impl eframe::App for ImageViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let pinned = self.current_item().map(|i| i.path.clone());
         self.cache.poll_results(ctx, pinned.as_deref());
+        self.gps_map.poll(ctx);
 
         self.handle_dropped_files(ctx);
         self.handle_global_shortcuts(ctx);
@@ -3074,6 +3543,7 @@ impl eframe::App for ImageViewerApp {
 
         self.render_top_bar(ctx);
         self.render_bottom_bar(ctx);
+        self.render_filmstrip_bar(ctx);
         self.render_info_panel(ctx);
 
         match self.view_mode {
@@ -3112,13 +3582,17 @@ fn draw_checkerboard(painter: &egui::Painter, rect: Rect) {
     }
 }
 
-fn info_section_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        egui::RichText::new(title)
-            .small()
-            .strong()
-            .color(Color32::from_rgb(150, 165, 188)),
-    );
+fn format_exposure_compact(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_s = trimmed.strip_suffix('s').unwrap_or(trimmed).trim();
+    if let Some(denom_str) = without_s.strip_prefix("1/") {
+        if let Ok(denom) = denom_str.trim().parse::<f64>() {
+            if denom >= 2.0 {
+                return format!("1/{}s", denom.round() as u64);
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 fn build_file_metadata_section(
